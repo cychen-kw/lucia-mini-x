@@ -55,7 +55,7 @@ if ! grep -q " $ALP/" /proc/mounts; then
 fi
 chown 0:0 /data/lucia /data/lucia/*.*
 chmod 755 /data/lucia /data/lucia/boot.sh
-chmod 600 /data/lucia/ai.env /data/lucia/admin_password /data/lucia/wpa_supplicant.conf /data/lucia/setup_password 2>/dev/null
+chmod 600 /data/lucia/ai.env /data/lucia/ai.json /data/lucia/admin_password /data/lucia/wpa_supplicant.conf /data/lucia/setup_password 2>/dev/null
 for d in proc sys dev dev/pts; do
     grep -q " $ALP/$d " /proc/mounts || mount --bind "/$d" "$ALP/$d"
 done

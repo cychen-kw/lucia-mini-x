@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
-"""Lucia Mini buttons + Gemini voice assistant. Stdlib only; runs in the Alpine chroot.
+"""Lucia Mini buttons + voice assistant (the AI services are in ai.py). Stdlib only; runs in the Alpine chroot.
 
 Audio leaves the device only after the voice key is pressed, never while muted.
 """
-import array, base64, datetime, fcntl, io, json, math, os, select, struct
-import subprocess, sys, threading, time, urllib.request, wave
+import array, fcntl, io, math, os, select, struct
+import subprocess, sys, threading, time, wave
 
-CHAT_MODEL = "gemini-3.5-flash-lite"
-TTS_MODEL = "gemini-3.8-flash-lite-tts"
-VOICE = "Kore"
-STYLE = "warm, gentle and relaxed, like chatting with a friend"   # then redo the prompts: wifi_setup.py --make-voice
-LOCATION = "台北市"                   # default place for weather etc.; edit to yours
-PROMPT = ("你是智慧音箱 Lucia mini X 的語音助理，名字叫 Lucia。用台灣繁體中文口語回答，簡短自然，通常一到三句。"
-          "回答會被直接唸出來，不要用 Markdown、條列、表情符號或網址。"
-          "天氣、新聞等即時資訊請用 Google 搜尋查證後再回答。你不能控制其他裝置，遇到時請直說。"
-          "如果錄音聽不清楚或沒有人說話，就說沒聽清楚，請對方再說一次。"
-          "使用者沒說地點時，預設在" + LOCATION + "。現在時間：")
-API = "https://generativelanguage.googleapis.com/v1beta/models/"
-KEY_FILE = "/data/lucia/ai.env"
+import ai
+
 MUTE_FILE = "/data/lucia/mic_muted"
 VOL_FILE = "/data/lucia/volume"         # boot.sh restores it
 GPIO = "/sys/devices/platform/soc/1000b000.pinctrl/mt_gpio"
@@ -36,7 +26,8 @@ OFF, RED, GREEN, BLUE, ORANGE = 0x00, 0x01, 0x04, 0x10, 0x05
 HOLD_S = 5                            # voice key held this long = Wi-Fi setup
 RESET_S, CONFIRM_S = 10, 20           # voice + mute held this long = factory reset; time to confirm
 # Everything the owner put in. Programs and SSH access stay; the settings page is back to its first password.
-USER_FILES = ("wpa_supplicant.conf", "wpa_supplicant.new", "volume", "volume.tmp", "mic_muted", "ai.env", "ai.env.tmp",
+USER_FILES = ("wpa_supplicant.conf", "wpa_supplicant.new", "volume", "volume.tmp", "mic_muted",
+              "ai.env", "ai.json", "ai.json.tmp",
               "admin_password", "admin_password.tmp")
 KEY_VOICE, KEY_MUTE, KEY_DOWN, KEY_UP = 30, 50, 114, 115
 
@@ -70,10 +61,27 @@ def apply_mute():
             f.write(cmd + "\n")
 
 
-def change_volume(step):
+def set_mute(on):
+    if on:
+        open(MUTE_FILE, "w").close()
+    elif muted():
+        os.remove(MUTE_FILE)
+    apply_mute()
+    log("muted" if on else "unmuted")
+
+
+def speaker_busy():
+    with open(SPK_STATUS) as f:
+        return not f.read().startswith("closed")
+
+
+def get_volume():
     out = subprocess.run(["amixer", "cget", "name=" + VOL_CTL], capture_output=True, text=True).stdout
-    reg = int(out.rsplit("values=", 1)[1].split()[0])
-    new = max(0, min(100, VOL_REG.get(reg, 50) + step))
+    return VOL_REG.get(int(out.rsplit("values=", 1)[1].split()[0]), 50)
+
+
+def set_volume(new):
+    new = max(0, min(100, round(new / 10) * 10))
     subprocess.run(["amixer", "-q", "cset", "name=" + VOL_CTL, str(new)], check=True)
     log("volume", new)
     try:
@@ -130,39 +138,8 @@ def upsample(pcm, prev):
     return out.tobytes(), prev
 
 
-def api(model, method, body):
-    with open(KEY_FILE) as f:
-        key = next(l.split("=", 1)[1].strip() for l in f if l.startswith("GEMINI_API_KEY="))
-    return urllib.request.urlopen(urllib.request.Request(
-        API + model + ":" + method, json.dumps(body).encode(),
-        {"x-goog-api-key": key, "Content-Type": "application/json"}), timeout=20)
-
-
-def audio_only(pcm):
-    """Google may append a C2PA signature (not sound) to the samples; played, it is a loud noise."""
-    i = pcm.find(b"jumdc2pa")
-    return pcm if i < 0 else pcm[:max(0, i - 20)]      # "C2PA" size, size "jumb", size
-
-
-def tts(text, model=TTS_MODEL):
-    """Yields 24 kHz s16 chunks as they are generated."""
-    with api(model, "streamGenerateContent?alt=sse", {
-            "contents": [{"parts": [{"text": text, "speechMetadata": {"style": STYLE}}]}],
-            "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
-                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}}}}) as r:
-        for line in r:
-            if line.startswith(b"data:"):
-                for c in json.loads(line[5:]).get("candidates", []):
-                    for part in c.get("content", {}).get("parts", []):
-                        if "inlineData" in part:
-                            raw = base64.b64decode(part["inlineData"]["data"])
-                            yield audio_only(raw)
-                            if b"jumdc2pa" in raw:
-                                return
-
-
 class Session(threading.Thread):
-    history = []                      # [(time, user content, model content)]
+    history = []                      # [(time, user turn, answer)]
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -193,6 +170,9 @@ class Session(threading.Thread):
             self.cancel()
 
     def converse(self):
+        self.cfg = ai.load()
+        if ai.missing(self.cfg):
+            raise RuntimeError("AI is not set up yet")
         led(BLUE)
         self.stop_airplay()
         wav = self.record()
@@ -206,14 +186,11 @@ class Session(threading.Thread):
             self.speak(reply, t)
 
     def stop_airplay(self):
-        def busy():
-            with open(SPK_STATUS) as f:
-                return not f.read().startswith("closed")
-        if busy():
+        if speaker_busy():
             log("stopping AirPlay")   # boot.sh restarts shairport-sync
             subprocess.run(["killall", "shairport-sync"])
             end = time.time() + 3
-            while busy() and time.time() < end:
+            while speaker_busy() and time.time() < end:
                 time.sleep(0.05)
 
     def record(self):
@@ -222,7 +199,8 @@ class Session(threading.Thread):
         ep, samples, px, py, skip = Endpointer(), [], 0, 0.0, 3
         while True:
             raw = p.stdout.read(BLOCK * 24)
-            if self.cancelled:
+            if self.cancelled or muted():                                # muted on the settings page meanwhile
+                p.kill()
                 return None
             if len(raw) < BLOCK * 24:
                 raise RuntimeError("microphone stopped")
@@ -245,25 +223,15 @@ class Session(threading.Thread):
                 return to_wav(samples) if state == "done" else None
 
     def ask(self, wav):
-        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-        user = {"role": "user", "parts": [{"inlineData": {
-            "mimeType": "audio/wav", "data": base64.b64encode(wav).decode()}}]}
         Session.history = [h for h in self.history if time.time() - h[0] < 180][-3:]
-        with api(CHAT_MODEL, "generateContent", {
-                "systemInstruction": {"parts": [{"text": PROMPT + now.strftime("%Y-%m-%d %H:%M 星期") + "一二三四五六日"[now.weekday()]}]},
-                "contents": [c for h in self.history for c in h[1:]] + [user],
-                "tools": [{"google_search": {}}],
-                "generationConfig": {"maxOutputTokens": 1024}}) as r:
-            content = json.load(r)["candidates"][0]["content"]
-        text = "".join(p.get("text", "") for p in content["parts"] if not p.get("thought")).strip()
-        if not text:
-            raise RuntimeError("empty answer")
-        self.history.append((time.time(), user, {"role": "model", "parts": [{"text": text}]}))
+        user, text = ai.answer(self.cfg, [h[1:] for h in self.history], wav)
+        if user and not self.cancelled:
+            self.history.append((time.time(), user, text))
         return text
 
     def speak(self, text, t0):
         p, prev, rest = None, 0, b""
-        for data in tts(text):
+        for data in ai.say(self.cfg, text):
             if self.cancelled:
                 return
             if p is None:
@@ -330,6 +298,7 @@ def factory_reset():
     os.sync()
     Session.history = []
     admin.sessions.clear()
+    admin.drafts.clear()
     subprocess.run(["amixer", "-q", "cset", "name=" + VOL_CTL, "50"])
     apply_mute()
 
@@ -363,7 +332,7 @@ def main():
         setup = start_setup()
     while True:
         in_setup = setup and setup.poll() is None
-        active = session and session.is_alive()
+        active = session and session.is_alive() and not session.cancelled
         blink = int(time.time() * 2) % 2
         if buttons.combo or buttons.confirm_until:
             led(RED if blink else OFF)
@@ -381,19 +350,14 @@ def main():
         actions.append(buttons.tick(time.time()))
         for act in filter(None, actions):
             in_setup = setup and setup.poll() is None
-            active = session and session.is_alive()
+            active = session and session.is_alive() and not session.cancelled
             try:
                 if act in ("up", "down"):
-                    change_volume(10 if act == "up" else -10)
+                    set_volume(get_volume() + (10 if act == "up" else -10))
                 elif act == "mute":
-                    if muted():
-                        os.remove(MUTE_FILE)
-                    else:
-                        open(MUTE_FILE, "w").close()
-                        if active:
-                            session.cancel()
-                    apply_mute()
-                    log("muted" if muted() else "unmuted")
+                    set_mute(not muted())
+                    if muted() and active:
+                        session.cancel()
                 elif act == "cancel":
                     if active:
                         session.cancel()
@@ -450,7 +414,6 @@ def selftest():
     out, prev = upsample(struct.pack("<hh", 100, -32768), 0)
     assert struct.unpack("<4i", out) == (100 * 32768, 100 * 65536, -32668 * 32768, -2**31) and prev == -32768
     assert to_wav([2.0**24, -2.0**20] * 10)[:4] == b"RIFF"
-    assert audio_only(b"ab" * 9 + b"C2PA\x1c\x1e\0\0\0\0\x1e\x1cjumb\0\0\0\x1ejumdc2pa rest") == b"ab" * 9 and audio_only(b"abcd") == b"abcd"
     V, M, U = KEY_VOICE, KEY_MUTE, KEY_UP
     def keys(*steps):                                 # (time, key) press, (time, -key) release
         b, got, steps, t = Buttons(), [], list(steps), 0

@@ -3,9 +3,9 @@
 把已停止服務的中華電信 **Lucia Mini（i寶貝）** 智慧音箱，不拆機改造成：
 
 - **AirPlay 音響**
-- **Gemini 語音助理**：按鍵說話，可用 Google 搜尋查天氣、新聞
+- **語音助理**：按鍵說話。可用 Gemini 或 OpenAI；用 Gemini 時能查天氣、新聞
 - **手機網頁設定 Wi-Fi**：不用 App、不用 SSH
-- **設定後台**：用瀏覽器填入自己的 Gemini 金鑰
+- **設定後台**：用瀏覽器查看狀態、調整音量，選擇 AI 服務並填入自己的金鑰
 - **SSH Linux 主機**（Alpine Linux，與原廠系統並存）
 
 > **這是業餘的改裝紀錄，只在一台音箱上測試過，不是一鍵安裝。** 操作有機會讓音箱無法開機，請先備份，風險自負。與中華電信、仁寶及 Google 無關。
@@ -45,24 +45,39 @@
 與音箱在同一個 Wi-Fi 時，用瀏覽器開 `http://lucia-mini.local`（或音箱的 IP）。
 
 - **初始密碼**：音箱的工廠編號，位置在 `/data/factory/serial.txt`。如果那裡不是 8～20 位數字，會改用隨機密碼，存在 `/data/lucia/setup_password`。
-- **Gemini 金鑰**：貼上後會先向 Google 確認可用才儲存，之後不會再顯示；也可以更換或移除。金鑰可到 [Google AI Studio](https://aistudio.google.com/apikey) 申請，費用由該帳號負擔。
-- **變更密碼**：建議第一次登入就改。忘記時可[恢復原廠設定](#恢復原廠設定)。
+- **音箱**：看 Wi-Fi、IP、AirPlay 和語音助理的狀態，以及 CPU、溫度、記憶體、儲存空間；調整音量、開關麥克風、試聽目前的聲音。
+- **AI 服務**：選 Gemini 或 OpenAI，見下一節。金鑰存好後只顯示前 10 碼，費用由金鑰的帳號負擔。
+- **個人化**：所在地點（查天氣用）和助理的個性。
+- **外觀**：跟隨系統、淺色或深色，記在這個瀏覽器。
+- **密碼**：建議第一次登入就改。忘記時可[恢復原廠設定](#恢復原廠設定)。
 
 後台使用未加密的 HTTP，只適合在自己家裡的網路使用，不要開放到網際網路。
+
+## 選擇 AI
+
+| 選項 | 需要 | 天氣、新聞 |
+|---|---|---|
+| Gemini | 一組 [Gemini 金鑰](https://aistudio.google.com/apikey) | 可以 |
+| OpenAI | 一組 [OpenAI 金鑰](https://platform.openai.com/api-keys) | 不行 |
+
+按「測試並儲存」會實際試一次「聽、想、說」，全部成功才儲存。
+
+**OpenAI 還沒有用真的服務測試過**，只測過 Gemini。設定頁沒有本地 AI 的選項，想接的人請看 [AGENTS.md](AGENTS.md) 自行修改。
 
 ## 恢復原廠設定
 
 1. 同時按住語音鍵和靜音鍵 10 秒，音箱會用語音詢問。
 2. 20 秒內按一下語音鍵確認。按其他鍵或不按，就會取消。
 
-會清除 Wi-Fi、Gemini 金鑰、音量、靜音狀態，後台密碼也會回到初始密碼；程式和 SSH 登入金鑰會保留。完成後自動進入 Wi-Fi 設定。
+會清除 Wi-Fi、AI 設定與金鑰、個人化、音量、靜音狀態，後台密碼也會回到初始密碼；程式和 SSH 登入金鑰會保留。完成後自動進入 Wi-Fi 設定。
 
 ## 內容
 
 | 路徑 | 用途 |
 |---|---|
 | `build/lucia_scripts/boot.sh` | 開機腳本：連線、修正權限、啟動各項服務 |
-| `build/lucia_scripts/assistant.py` | 按鍵、語音助理、恢復原廠設定 |
+| `build/lucia_scripts/assistant.py` | 按鍵、錄音、播放、恢復原廠設定 |
+| `build/lucia_scripts/ai.py` | 連接各家 AI 服務 |
 | `build/lucia_scripts/wifi_setup.py` | 設定熱點與網頁、語音提示 |
 | `build/lucia_scripts/admin.py` | 設定後台 |
 | `build/lucia_scripts/voice/` | 語音提示音檔（由 Gemini 語音模型產生） |
@@ -72,7 +87,7 @@
 | `tools/make_simg.py` | 製作可刷入的映像與救援映像 |
 | `tools/rootfs_guard.sh` | 保存、檢查、還原系統簽章區塊 |
 
-三支 Python 程式都能用 `--selftest` 在電腦上自我檢查。
+四支 Python 程式都能用 `--selftest` 在電腦上自我檢查。
 
 ## 安裝概要
 
@@ -81,8 +96,8 @@
 1. **備份。** 按住音量＋和音量－再插 USB，進入 BROM 模式，用唯讀工具備份分割區表、`nvram`、`misc`、`boot_a`。`/data` 的檔案也必須備份，但目前沒有現成的工具，做法見 AGENTS.md。
 2. **開啟 ADB。** 從自己的 `/data` 備份移除 `retail.flag`，用 `tools/make_simg.py` 做成映像。按住音量＋再插 USB 進入 fastboot，用 `tools/fastboot_slim_flash.py userdata 映像.simg` 寫回。之後 `ADB_LIBUSB=1 adb shell` 就是 root。
 3. **安裝 Alpine。** 把 Alpine Linux 3.20 `armv7` minirootfs 解壓到 `/data/lucia/alpine`，安裝 `shairport-sync avahi openssh dbus alsa-utils python3`。`shairport-sync.conf` 放到 Alpine 的 `/etc/`，自己的 SSH 公鑰放到 `/root/.ssh/authorized_keys`，並關閉密碼登入。
-4. **放入程式。** `boot.sh`、`assistant.py`、`wifi_setup.py`、`admin.py`、`boot.wav`、`voice/` 放到 `/data/lucia/`。
-5. **語音助理的 key。** 在設定後台填入。預設地點是 `assistant.py` 的 `LOCATION`。
+4. **放入程式。** `boot.sh`、`assistant.py`、`ai.py`、`wifi_setup.py`、`admin.py`、`boot.wav`、`voice/` 放到 `/data/lucia/`。
+5. **語音助理。** 在設定後台選 AI 服務、填入金鑰和所在地點。
 6. **開機自動啟動。** 要在 `system_a` 加入 `lucia-custom.service`，**這一步會破壞簽章**，必須用 `tools/rootfs_guard.sh` 還原並檢查，也要先做好救援映像。還原功能只在映像檔上測試過，沒有把握請不要做，改為每次開機後手動執行 `/data/lucia/boot.sh`。
 
 ## 踩過的坑

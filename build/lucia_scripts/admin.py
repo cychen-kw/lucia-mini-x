@@ -1,27 +1,19 @@
 #!/usr/bin/env python3
-"""Settings page at http://lucia-mini.local for the owner's own Gemini key. assistant.py runs it as a thread.
+"""Settings page at http://lucia-mini.local to see and adjust the speaker and choose the AI services. assistant.py runs it as a thread.
 
 The first password is default_password() from wifi_setup.py (the factory number). Plain HTTP: home network only.
   --selftest
 """
-import hashlib, hmac, html, http.cookies, json, os, re, secrets, socket, sys, tempfile, threading, time
-import urllib.error, urllib.parse, urllib.request
+import copy, glob, hashlib, hmac, html, http.cookies, json, os, re, secrets, shutil, socket, sys, tempfile, threading, time, urllib.parse
 
-from wifi_setup import DIR, Handler as Base, Server, default_password, log, page
+import ai
+import assistant as speaker
+from wifi_setup import DIR, Handler as Base, Server, default_password, host, log, page
 
-KEY_FILE, HASH_FILE = DIR + "ai.env", DIR + "admin_password"      # both removed by the factory reset
-MODELS = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
+HASH_FILE = DIR + "admin_password"                               # removed by the factory reset, like ai.CONF
 SESSION_S = 3600
 sessions, slow = {}, threading.Lock()                             # cookie -> expiry
-
-
-def save(path, text):
-    """Write + rename: safe if the plug is pulled. Readable by root only."""
-    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(path + ".tmp", path)
+drafts, testing = {}, threading.Lock()                            # cookie -> settings that failed the test, keys included
 
 
 def digest(pw, salt):
@@ -39,47 +31,303 @@ def right(pw):
 
 def set_password(pw):
     salt = secrets.token_hex(16)
-    save(HASH_FILE, salt + " " + digest(pw, salt))
+    ai.write(HASH_FILE, salt + " " + digest(pw, salt))
 
 
-def key_problem(key):
-    """Asks Google whether the key works. '' if it does."""
-    if not re.fullmatch(r"[A-Za-z0-9_.\-]{20,200}", key):
-        return "金鑰格式不對，請整串重新複製貼上。"
-    try:
-        urllib.request.urlopen(urllib.request.Request(MODELS, headers={"x-goog-api-key": key}), timeout=15).close()
-    except urllib.error.HTTPError as e:
-        return "Google 不接受這組金鑰，沒有儲存。" if e.code in (400, 401, 403) else "Google 暫時無法檢查金鑰，請稍後再試。"
-    except OSError:
-        return "連不上 Google，沒有儲存。請確認網路後再試。"
-    return ""
+def from_form(q, old):
+    """The submitted AI settings on top of the old ones. An empty key field keeps the key."""
+    cfg = copy.deepcopy(old)
+
+    def key(name, was):
+        new = q.get(name, "").strip()
+        if new and not re.fullmatch(r"[\x21-\x7e]{1,300}", new):
+            raise ValueError("金鑰格式不對，請整串重新複製貼上。")
+        return new or was
+    if q.get("mode") not in ("gemini", "openai"):
+        raise ValueError("請選擇 AI 服務。")
+    cfg["mode"] = q["mode"]
+    for k in ("gemini_key", "openai_key"):
+        cfg[k] = key(k, cfg[k])
+    if ai.missing(cfg):
+        raise ValueError(ai.missing(cfg))
+    return cfg
+
+
+def cpu_times():
+    with open("/proc/stat") as f:
+        t = [int(x) for x in f.readline().split()[1:9]]
+    return sum(t), t[3] + t[4]                                    # all, idle + waiting for the disk
+
+
+def cpu_percent(old, new):
+    """The kernel switches cores off and on, which can turn the counters back; None then."""
+    total, idle = new[0] - old[0], new[1] - old[1]
+    return round(100 * (total - idle) / total) if total > 0 and 0 <= idle <= total else None
+
+
+def status():
+    """What the speaker does right now; None where it cannot be read."""
+    out = dict.fromkeys(("wifi", "signal", "ip", "airplay", "playing", "volume", "muted", "cpu", "temp", "mem", "disk", "up"))
+
+    def wifi():
+        info = dict(l.split("=", 1) for l in host("wpa_cli", "-i", "wlan0", "-p", "/tmp/wpa_supplicant", "status").stdout.splitlines() if "=" in l)
+        name = re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), info.get("ssid", "").encode())
+        out.update(wifi=name.decode("utf-8", "replace") or None, ip=info.get("ip_address"))
+
+    def signal():
+        m = re.search(r"signal: (-?\d+)", host("iw", "dev", "wlan0", "link").stdout)
+        out["signal"] = m and ("強" if int(m[1]) >= -60 else "中等" if int(m[1]) >= -72 else "弱")
+
+    def airplay():
+        with open("/proc/net/tcp") as f:
+            out["airplay"] = ":1388 00000000:0000 0A" in f.read()          # port 5000, listening
+
+    def cpu():
+        old = cpu_times()
+        time.sleep(.2)
+        out["cpu"] = cpu_percent(old, cpu_times())
+
+    def temp():
+        for zone in glob.glob("/sys/class/thermal/thermal_zone*/"):
+            with open(zone + "type") as f, open(zone + "temp") as t:
+                if f.read().strip() == "mtktscpu":
+                    out["temp"] = round(int(t.read()) / 1000)
+
+    def memory():
+        with open("/proc/meminfo") as f:
+            m = {l.split(":")[0]: int(l.split()[1]) * 1024 for l in f}
+        out["mem"] = m["MemTotal"] - m["MemAvailable"], m["MemTotal"]
+
+    def disk():
+        d = shutil.disk_usage(DIR)
+        out["disk"] = d.used, d.total
+
+    def up():
+        with open("/proc/uptime") as f:
+            out["up"] = int(float(f.read().split()[0]))
+    for probe in (cpu, temp, memory, disk, up, wifi, signal, airplay, lambda: out.update(playing=speaker.speaker_busy()),
+                  lambda: out.update(volume=speaker.get_volume()), lambda: out.update(muted=speaker.muted())):
+        try:                                                      # one that fails must not hide the others
+            probe()
+        except Exception as e:
+            log("admin: status:", type(e).__name__, e)
+    out["assistant"] = "還沒設定 AI" if ai.missing(ai.load()) else "麥克風已靜音" if out["muted"] else "可以使用"
+    return out
+
+
+ICONS = {
+    "/": "<rect x=6 y=3 width=12 height=18 rx=3 /><circle cx=12 cy=14.5 r=3 /><path d='M12 7h.01'/>",
+    "/ai": "<path d='M4 5h16v11H11l-5 4v-4H4z'/><path d='M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01'/>",
+    "/personal": "<circle cx=12 cy=8 r=4 /><path d='M4 21c0-4 3.5-6.5 8-6.5s8 2.500 8 6.500'/>",
+    "/password": "<rect x=5 y=11 width=14 height=10 rx=2 /><path d='M8 11V8a4 4 0 0 1 8 0v3'/>",
+    "yes": "<path d='M5 12.5l4.500 4.500L19 7.500'/>", "no": "<path d='M6.500 6.500l11 11M17.500 6.500l-11 11'/>"}
+VIEWS = {"/": "音箱", "/ai": "AI 服務", "/personal": "個人化", "/password": "密碼"}
+
+
+def icon(name):
+    return ("<svg viewBox='0 0 24 24' width=20 height=20 fill=none stroke=currentColor stroke-width=1.8 stroke-linecap=round "
+            "stroke-linejoin=round aria-hidden=true>%s</svg>" % ICONS[name])
+
+
+HEAD = """<script>try{const t=localStorage.theme;if(t)document.documentElement.dataset.theme=t}catch(e){}</script><style>
+.shell{display:grid;grid-template-columns:14.5rem minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:1.75rem 1rem 1.25rem;background:var(--card);border-right:1px solid var(--line)}
+.brand{font-weight:700;font-size:1.125rem;margin:0 .75rem 1.25rem}
+nav{display:grid;gap:.125rem}nav a{display:flex;align-items:center;gap:.625rem;min-height:2.75rem;padding:0 .75rem;border-radius:.5rem;color:var(--ink);text-decoration:none}
+nav a:hover{background:var(--bg)}nav a[aria-current]{background:var(--tint);color:var(--blue);font-weight:600}
+.tools{margin-top:auto;display:grid;gap:.75rem;padding:0 .25rem}.tools label{margin:0 0 .25rem;font-weight:400;font-size:.875rem;color:var(--soft)}.tools button{width:100%}
+main{padding:2.25rem 2.5rem 4rem;width:100%;max-width:49rem}main>h1:not(:first-child){margin-top:0}
+.group{background:var(--card);border:1px solid var(--line);border-radius:.625rem;margin:0 0 1.25rem}.group>*{padding:.875rem 1.125rem;margin:0}.group>*+*{border-top:1px solid var(--line)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:.5rem 1.5rem;min-height:3.5rem}.row>:first-child{flex:none}.row>:last-child{text-align:right;overflow-wrap:anywhere;min-width:0}
+.row label,.row b,.name{font-weight:600;margin:0}.row small{display:block;font-weight:400}.row>div{text-align:left}.row>div:first-child{flex:1}
+dl dt{font-weight:600}dl dd{margin:0;display:flex;gap:.5rem;align-items:center}dd:before{content:"";flex:none;width:1.125rem;height:1.125rem;background:var(--good);-webkit-mask:var(--i);mask:var(--i)}
+dd.yes{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E")}dd.no{color:var(--bad);font-weight:600;--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.5 6.5l11 11M17.5 6.5l-11 11'/%3E%3C/svg%3E")}dd.no:before{background:var(--bad)}dd.num{font-variant-numeric:tabular-nums}dd.num:before{content:none}dd.off{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E")}dd.off:before{background:var(--soft)}
+input:disabled{opacity:.5;cursor:default}
+.vol{display:grid;grid-template-columns:1fr auto;gap:.25rem 1rem;align-items:center}.vol label{margin:0;font-weight:600}.vol output{font-size:1.5rem;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.2}
+input[type=range]{appearance:none;grid-column:1/-1;width:100%;height:2.75rem;margin:0;cursor:pointer;background:none;border-radius:.5rem}
+input[type=range]::-webkit-slider-runnable-track{height:.5rem;border-radius:.25rem;background:linear-gradient(var(--fill),var(--fill)) 0/calc(var(--v)*1%) no-repeat var(--rail)}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:1.75rem;height:1.75rem;margin-top:-.625rem;border:2px solid var(--fill);border-radius:50%;background:#fff}
+input[type=range]::-moz-range-track{height:.5rem;border-radius:.25rem;background:var(--rail)}input[type=range]::-moz-range-progress{height:.5rem;border-radius:.25rem;background:var(--fill)}
+input[type=range]::-moz-range-thumb{box-sizing:border-box;width:1.75rem;height:1.75rem;border:2px solid var(--fill);border-radius:50%;background:#fff}
+.switch{appearance:none;flex:none;width:3.25rem;height:2rem;margin:0;border:1px solid var(--edge);border-radius:1rem;background:var(--bg);cursor:pointer;position:relative;transition:background-color .15s}
+.switch:before{content:"";position:absolute;inset:.25rem auto .25rem .25rem;width:1.375rem;border-radius:50%;background:var(--edge);transition:transform .15s,background-color .15s}
+.switch:checked{background:var(--fill);border-color:var(--fill)}.switch:checked:before{transform:translateX(1.25rem);background:#fff}
+.pick{display:flex;gap:.75rem;align-items:flex-start;cursor:pointer;font-weight:600}.pick:hover{background:var(--bg)}.pick:first-child{border-radius:.6rem .6rem 0 0}.pick:last-child{border-radius:0 0 .6rem .6rem}.pick:has(:checked){background:var(--tint)}
+.pick input{width:1.125rem;height:1.125rem;margin:.22rem 0 0;flex:none}.pick small{display:block;font-weight:400}
+fieldset{border:0;padding:0;margin:0;min-width:0}legend{font-size:1.0625rem;font-weight:700;padding:0;margin:0 0 .625rem}legend+.soft{margin-top:0}#keys{margin-top:2rem}.fields label{margin-top:0}.fields small{display:block;margin-top:.375rem}.group>[hidden]:first-child+*{border-top:0}
+.tip{background:var(--tint);padding:.75rem 1rem;border-radius:.5rem;margin:0 0 1.25rem}
+
+.actions{display:flex;flex-wrap:wrap;gap:.75rem;margin:1.5rem 0}.after{margin-top:2.5rem}
+.err ul,.ok ul{list-style:none;margin:.625rem 0 0;padding:0;display:grid;gap:.5rem}.err li,.ok li{display:grid;grid-template-columns:1.25rem 1fr;gap:.5rem;overflow-wrap:anywhere}.err svg,.ok svg{margin-top:.12rem}.err li.yes{color:var(--ink)}
+@media(max-width:47.99rem){.shell{display:block}.side{position:static;height:auto;display:grid;grid-template-columns:1fr auto;align-items:center;gap:.75rem;padding:.75rem 1rem 0;border-right:0;border-bottom:1px solid var(--line)}
+.brand{margin:0}.tools{grid-row:1;grid-column:2;margin:0;padding:0;display:flex}.tools label{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}.tools select{width:auto}.tools button{width:auto;white-space:nowrap;padding:.5rem .75rem}
+nav{grid-column:1/-1;grid-template-columns:repeat(4,1fr);gap:0;margin:0 -.25rem}nav a{justify-content:center;border-radius:0;border-bottom:3px solid transparent;padding:0;font-size:.9375rem}nav svg{display:none}nav a[aria-current]{background:none;border-color:var(--blue)}
+main{padding:1.5rem 1rem 3rem}.actions button{flex:1}}
+</style>"""
+THEME = """<script>{const s=document.getElementById('theme'),r=document.documentElement;s.value=r.dataset.theme||'';
+s.onchange=()=>{if(s.value)r.dataset.theme=s.value;else delete r.dataset.theme;try{s.value?localStorage.theme=s.value:delete localStorage.theme}catch(e){}}}</script>"""
+HOME_JS = """<script>{
+const $=i=>document.getElementById(i),vol=$('volume'),mic=$('mic'),play=$('play'),said=$('said');let busy=0;
+async function send(path,data){busy++;try{const r=await fetch(path,{method:'POST',body:new URLSearchParams(data)});if(r.status==403)location.reload();return await r.json()}
+catch(e){return{error:'連不上音箱，請確認手機或電腦在同一個 Wi-Fi。'}}finally{busy--}}
+let last=LAST,drag=0,lost=0;
+const level=()=>{$('level').value=vol.disabled?'讀不到':vol.value;vol.style.setProperty('--v',vol.value)};
+function fail(text){said.textContent=text;said.hidden=false;lost=0}
+function show(s){last=s;
+  for(const k in s.state){$(k).textContent=s[k];$(k).className=s.state[k]}
+  vol.disabled=s.volume===null;if(!drag)vol.value=s.volume||0;level();
+  mic.disabled=s.muted===null;mic.checked=s.muted===false;$('micnote').textContent=s.micnote}
+async function act(path,data){said.hidden=true;const r=await send(path,data);if(path=='/volume')drag=0;if(r.error)fail(r.error);show(r.error?last:r)}
+vol.oninput=()=>{drag=1;level()};vol.onchange=()=>act('/volume',{v:vol.value});
+mic.onchange=()=>act('/mute',{on:mic.checked?0:1});
+play.onclick=async()=>{play.disabled=true;play.textContent='播放中…';await act('/sample',{x:1});play.disabled=false;play.textContent='播放'};
+setInterval(async()=>{if(document.hidden||busy)return;try{const r=await fetch('/status');if(r.status==403)location.reload();const s=await r.json();if(busy)return;
+  if(lost)said.hidden=true;lost=0;show(s)}catch(e){if(!busy&&(said.hidden||lost)){fail('連不上音箱，正在重試…');lost=1}}},5000);
+}</script>"""
+AI_JS = """<script>{
+const f=document.getElementById('ai');
+function show(){for(const x of['gemini','openai'])document.getElementById(x).hidden=f.elements.mode.value!=x}
+f.addEventListener('change',show);
+f.addEventListener('submit',()=>{const b=document.getElementById('go');b.disabled=true;b.textContent='測試中，最久約 90 秒…'});
+addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+show();
+}</script>"""
+LABELS = {"hear": "聽", "think": "想", "say": "說"}
+
+
+def esc(text):
+    return html.escape(text, quote=True)
 
 
 def login_page(msg=""):
     return page("<h1>Lucia mini X 設定後台</h1>%s<form method=post action=/login><label for=p>密碼</label>"
-                "<input id=p name=pw type=password autocomplete=current-password autofocus><button>登入</button></form>"
-                "<p>初始密碼是這台音箱的工廠編號，位置：<code>/data/factory/serial.txt</code>。" % msg, title="設定後台")
+                "<input id=p name=pw type=password autocomplete=current-password required autofocus><button>登入</button></form>"
+                "<p class=soft>初始密碼是這台音箱的工廠編號，存在音箱的這個檔案：<br><code>/data/factory/serial.txt</code>。</p>" % msg, title="設定後台",
+                refresh=HEAD.split("<style>")[0])
 
 
-def home_page(msg=""):
-    has = os.path.exists(KEY_FILE)
-    return page(
-        "<h1>Lucia mini X 設定後台</h1>%s%s<h2>Gemini 金鑰</h2><p>目前：%s</p>"
-        "<form method=post action=/key><label for=k>%s</label>"
-        "<input id=k name=key type=password maxlength=200 autocomplete=off required><button>檢查並儲存</button></form>"
-        "<p>可到 <a href=https://aistudio.google.com/apikey target=_blank rel=noreferrer>Google AI Studio</a> 申請。"
-        "使用費用由金鑰的帳號負擔。</p>%s"
-        "<h2>變更後台密碼</h2><form method=post action=/password><label for=o>目前的密碼</label>"
-        "<input id=o name=old type=password autocomplete=current-password required><label for=n>新密碼（至少 8 個字）</label>"
-        "<input id=n name=new type=password minlength=8 maxlength=100 autocomplete=new-password required>"
-        "<button>變更密碼</button></form><form method=post action=/logout><button class=plain>登出</button></form>" % (
-            msg, "" if os.path.exists(HASH_FILE) else "<p class=err>你還在使用預設密碼，建議在下方變更。</p>",
-            "已設定" if has else "尚未設定，語音助理還不能回答", "換成新的金鑰" if has else "貼上金鑰",
-            "<form method=post action=/forget><button class=plain>移除金鑰</button></form>" if has else ""), title="設定後台")
+def shell(view, body, msg=""):
+    links = "".join("<a href=%s%s>%s%s</a>" % (p, " aria-current=page" if p == view else "", icon(p), t) for p, t in VIEWS.items())
+    return page("<div class=shell><header class=side><p class=brand>Lucia mini X</p><nav aria-label=設定>%s</nav><div class=tools><div>"
+                "<label for=theme>外觀</label><select id=theme><option value=''>跟隨系統<option value=light>淺色<option value=dark>深色</select></div>"
+                "<form method=post action=/logout><button class=plain>登出</button></form></div></header><main><h1>%s</h1>%s%s</main></div>%s"
+                % (links, VIEWS[view], msg, body, THEME), title=VIEWS[view], head=HEAD)
+
+
+def hardware(s):
+    def used(pair, unit, name, digits):
+        return pair and "%d%% (%.*f / %.*f %s)" % (round(100 * pair[0] / pair[1]), digits, pair[0] / unit, digits, pair[1] / unit, name)
+    day, hour, minute = (s["up"] or 0) // 86400, (s["up"] or 0) // 3600 % 24, (s["up"] or 0) // 60 % 60
+    return {"cpu": None if s["cpu"] is None else "%d%%" % s["cpu"], "temp": None if s["temp"] is None else "%d°C" % s["temp"],
+            "mem": used(s["mem"], 1 << 20, "MB", 0), "disk": used(s["disk"], 1 << 30, "GB", 1),
+            "up": None if s["up"] is None else "%d 天 %d 小時" % (day, hour) if day else "%d 小時 %d 分" % (hour, minute) if hour else "%d 分" % minute}
+
+
+def live(s):
+    """status() as the words on the page, and yes, no or off for each row; also what the page's script receives."""
+    air, muted, hard = s["airplay"], s["muted"], hardware(s)
+    return {**{k: v or "讀不到" for k, v in hard.items()},
+            "wifi": s["wifi"] + ("，訊號" + s["signal"] if s["signal"] else "") if s["wifi"] else "讀不到", "ip": s["ip"] or "讀不到",
+            "airplay": "讀不到" if air is None else "沒有回應，稍等幾秒會自動重啟" if not air else "播放中" if s["playing"] else "可以連線",
+            "assistant": s["assistant"], "volume": s["volume"], "muted": muted,
+            "micnote": "讀不到麥克風的狀態" if muted is None else "已靜音，按語音鍵也不會錄音" if muted else "開啟中，按語音鍵才會錄音",
+            "state": {**{k: "num" if v else "no" for k, v in hard.items()}, "wifi": "yes" if s["wifi"] else "no", "ip": "yes" if s["ip"] else "no", "airplay": "yes" if air else "no",
+                      "assistant": {"可以使用": "yes", "麥克風已靜音": "off"}.get(s["assistant"], "no")}}
+
+
+def speaker_page(msg=""):
+    s = live(status())
+    missing, vol, muted = ai.missing(ai.load()), s["volume"], s["muted"]
+    return shell("/", (
+        "<p class=tip>還沒設定 AI，語音助理不能回答。<a href=/ai>前往設定</a></p>" if missing else "") + (
+        "<p id=said role=alert class=err hidden></p><div class=group><div class=vol><label for=volume>音量</label><output id=level for=volume>%s</output>"
+        "<input id=volume type=range min=0 max=100 step=10 value=%s style=--v:%s%s></div>"
+        "<div class=row><div><label for=mic>麥克風</label><small id=micnote>%s</small></div><input id=mic type=checkbox role=switch class=switch%s></div>"
+        "<div class=row><div><b>試聽聲音</b><small>用目前設定的聲音唸一句話</small></div><button id=play class=plain%s>播放</button></div></div>"
+        "<h2>目前狀態</h2><dl class=group>%s</dl><h2>硬體</h2><dl class=group>%s</dl>") % (
+            "讀不到" if vol is None else vol, vol or 0, vol or 0, " disabled" if vol is None else "", s["micnote"],
+            " disabled" if muted is None else "" if muted else " checked", " disabled" if missing else "",
+            *("".join("<div class=row><dt>%s</dt><dd id=%s class=%s>%s</dd></div>" % (t, k, s["state"][k], esc(s[k])) for k, t in rows) for rows in (
+                (("wifi", "Wi-Fi"), ("ip", "IP 位址"), ("airplay", "AirPlay"), ("assistant", "語音助理")),
+                (("cpu", "CPU 使用量"), ("temp", "CPU 溫度"), ("mem", "記憶體"), ("disk", "儲存空間"), ("up", "已開機")))))
+        + HOME_JS.replace("LAST", json.dumps(s).replace("<", "\\u003c")), msg)
+
+
+def key_input(name, label, key):
+    # enough to tell two keys apart: "AIzaSy" and "sk-proj-" are the same for everybody
+    hint = "" if not key else "已填 %s…，留空沿用" % esc(key[:10]) if len(key) >= 30 else "已填，留空沿用"
+    return ("<label for=%s>%s</label><input id=%s name=%s type=password maxlength=300 autocomplete=off placeholder='%s'>"
+            % (name, label, name, name, hint))
+
+
+def ai_page(msg="", draft=None):
+    saved = ai.load()
+    cfg = draft or saved
+    modes = "".join("<label class=pick><input type=radio name=mode value=%s%s><span>%s<small>%s</small></span></label>" % (
+        k, " checked" if cfg["mode"] == k else "", t, d) for k, t, d in (
+            ("gemini", "Gemini", "一組金鑰就好，能查天氣和新聞"), ("openai", "OpenAI", "一組金鑰就好，不能查即時資訊")))
+    link = "<small>到 <a href=%s target=_blank rel=noreferrer>%s</a> 申請</small>"
+    keys = saved["gemini_key"] or saved["openai_key"]
+    return shell("/ai", (
+        "<form method=post action=/ai id=ai><fieldset><legend>使用的服務</legend><div class=group>%s</div></fieldset>"
+        "<fieldset id=keys><legend>金鑰</legend><div class='group fields'><div id=gemini>%s%s</div><div id=openai>%s%s</div></div></fieldset>"
+        "<p class=soft>儲存前會實際試一次聽、想、說。錄音和文字會傳到你選的服務，費用由金鑰的帳號負擔。</p>"
+        "<div class=actions><button id=go>測試並儲存</button></div></form>") % (
+            modes, key_input("gemini_key", "Gemini 金鑰", cfg["gemini_key"]), link % ("https://aistudio.google.com/apikey", "Google AI Studio"),
+            key_input("openai_key", "OpenAI 金鑰", cfg["openai_key"]), link % ("https://platform.openai.com/api-keys", "OpenAI"))
+        + ("<h2 class=after>移除金鑰</h2><p class=soft>音箱會忘記所有金鑰，語音助理在重新設定前不能回答。</p><form method=post action=/forget "
+           "onsubmit=\"return confirm('要移除所有金鑰嗎？移除後要重新貼上才能使用。')\"><button class='plain danger'>移除所有金鑰</button></form>" if keys else "") + AI_JS, msg)
+
+
+def personal_page(msg=""):
+    cfg = ai.load()
+    return shell("/personal", "<form method=post action=/personal><div class='group fields'><div><label for=place>所在地點</label><input id=place name=place maxlength=40 required value='%s' "
+                 "aria-describedby=placenote><small id=placenote>沒說地點時，用這裡查天氣</small></div><div><label for=persona>助理的個性（可不填）</label>"
+                 "<textarea id=persona name=persona rows=4 maxlength=300 placeholder='例如：說話幽默一點，叫我老闆'>%s</textarea></div></div>"
+                 "<div class=actions><button>儲存</button></div></form>" % (esc(cfg["place"]), html.escape(cfg["persona"])), msg)
+
+
+def password_page(msg=""):
+    return shell("/password", ("" if os.path.exists(HASH_FILE) else "<p class=tip>你還在使用初始密碼，建議換成自己的。</p>")
+                 + "<form method=post action=/password><div class='group fields'><div><label for=o>目前的密碼</label><input id=o name=old type=password autocomplete=current-password required></div>"
+                 "<div><label for=n>新密碼（至少 8 個字）</label><input id=n name=new type=password minlength=8 maxlength=100 autocomplete=new-password required></div></div>"
+                 "<div class=actions><button>變更密碼</button></div></form><p class=soft>忘記密碼時，可以按住音箱的語音鍵和靜音鍵 10 秒，恢復原廠設定。</p>", msg)
+
+
+PAGES = {"/": speaker_page, "/ai": ai_page, "/personal": personal_page, "/password": password_page}
 
 
 def note(text, bad=False):
     return "<p class=%s role=alert>%s</p>" % ("err" if bad else "ok", html.escape(text))
+
+
+def results(got):
+    ok = all(good for good, _ in got.values())
+    return "<div class=%s role=alert>%s<ul>%s</ul></div>" % (
+        "ok" if ok else "err", "三步都可以用，已儲存。按語音鍵就能開始對話。" if ok else "沒有儲存，原本的設定不變。修正後再試一次，金鑰不用重填。",
+        "".join("<li class=%s>%s<span>%s：%s</span></li>" % (w, icon(w), LABELS[k], html.escape(got[k][1]))
+                for k in ai.STEPS for w in ["yes" if got[k][0] else "no"]))
+
+
+def play_sample():
+    """'' or why nothing was played."""
+    cfg = ai.load()
+    if ai.missing(cfg):
+        return "還沒設定 AI，請先到「AI 服務」設定。"
+    if not testing.acquire(blocking=False):
+        return "正在測試或播放，請稍後再試。"
+    try:
+        if speaker.speaker_busy():
+            return "音箱正在播放其他聲音，停止後再試聽。"
+        s = speaker.Session()
+        s.cfg = cfg
+        s.speak("你好，我是 Lucia，這是我現在的聲音。", time.time())
+        return ""
+    except Exception as e:
+        log("admin: sample:", type(e).__name__, e)
+        return "沒有播放成功：" + ai.explain(e)
+    finally:
+        testing.release()
 
 
 class Handler(Base):
@@ -93,14 +341,23 @@ class Handler(Base):
     def go(self, cookie=None):
         self.reply(b"", 303, Location="/", **({"Set-Cookie": cookie} if cookie else {}))
 
+    def json(self, data):
+        self.reply(json.dumps(data).encode(), **{"Content-Type": "application/json"})
+
     def do_GET(self):
-        if self.path != "/":
+        if self.path in ("/login", "/logout", "/forget"):         # reload after such a form
+            return self.go()
+        if self.path not in PAGES and self.path != "/status":
             return self.reply(b"", 404)
-        self.reply(home_page() if self.token() else login_page())
+        if not self.token():
+            return self.reply(login_page(), 403 if self.path == "/status" else 200)
+        if self.path == "/status":
+            return self.json(live(status()))
+        self.reply(PAGES[self.path]())
 
     def do_POST(self):
         n = self.headers.get("Content-Length", "")
-        if not n.isdigit() or int(n) > 4000:
+        if not n.isdigit() or int(n) > 16000:
             return self.reply(b"", 400)
         q = dict(urllib.parse.parse_qsl(self.rfile.read(int(n)).decode("utf-8", "replace")))
         token = self.token()
@@ -110,36 +367,78 @@ class Handler(Base):
             now = time.time()
             for old in [t for t, end in list(sessions.items()) if end < now]:
                 sessions.pop(old, None)
+                drafts.pop(old, None)
             token = secrets.token_urlsafe(32)
             sessions[token] = now + SESSION_S
             return self.go("s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d" % (token, SESSION_S))
         if not token:                                             # SameSite=Strict also stops other sites' forms here
             return self.reply(login_page(note("請先登入。", True)), 403)
-        if self.path == "/key":
-            key = q.get("key", "").strip()
-            err = key_problem(key)
-            if not err:
-                save(KEY_FILE, "GEMINI_API_KEY=%s\n" % key)
-                log("admin: key saved")
-            return self.reply(home_page(note(err or "金鑰可以使用，已儲存。按語音鍵就能開始對話。", bool(err))))
+        if self.path == "/ai":
+            old = drafts.get(token) or ai.load()
+            try:
+                cfg = from_form(q, old)
+            except ValueError as e:
+                return self.reply(ai_page(note(str(e), True), old))
+            if not testing.acquire(blocking=False):
+                return self.reply(ai_page(note("另一個測試還沒結束，請稍後再試。", True), cfg))
+            try:
+                got = ai.check(cfg)
+            finally:
+                testing.release()
+            if all(good for good, _ in got.values()):
+                now = ai.load()                                   # place and persona may have changed meanwhile
+                ai.save({**cfg, "place": now["place"], "persona": now["persona"]})
+                drafts.pop(token, None)
+                log("admin: AI settings saved:", *(ai.step(cfg, k)["by"] for k in ai.STEPS))
+                return self.reply(ai_page(results(got)))
+            if token in sessions:
+                drafts[token] = cfg
+            return self.reply(ai_page(results(got), cfg))
+        if self.path in ("/volume", "/mute", "/sample"):
+            try:
+                if self.path == "/volume":
+                    if not re.fullmatch(r"\d{1,3}", q.get("v", "")):
+                        return self.reply(b"", 400)
+                    speaker.set_volume(int(q["v"]))
+                elif self.path == "/mute":
+                    speaker.set_mute(q.get("on") != "0")
+                else:
+                    err = play_sample()
+                    if err:
+                        return self.json({"error": err})
+            except Exception as e:
+                log("admin:", self.path, type(e).__name__, e)
+                return self.json({"error": "音箱沒有照做，請再試一次。"})
+            return self.json(live(status()))
+        if self.path == "/personal":
+            place, persona = (" ".join(q.get(k, "").split()) for k in ("place", "persona"))
+            if not 1 <= len(place) <= 40 or len(persona) > 300:
+                return self.reply(personal_page(note("地點請填 1 到 40 個字，個性最多 300 個字。", True)))
+            ai.save({**ai.load(), "place": place, "persona": persona})
+            return self.reply(personal_page(note("已儲存，下次對話就會套用。")))
         if self.path == "/forget":
-            if os.path.exists(KEY_FILE):
-                os.remove(KEY_FILE)
-            log("admin: key removed")
-            return self.reply(home_page(note("金鑰已移除。")))
+            cfg = ai.load()
+            for part in (cfg[k] for k in ai.STEPS):
+                part["key"] = ""
+            ai.save({**cfg, "gemini_key": "", "openai_key": ""})
+            drafts.clear()
+            log("admin: keys removed")
+            return self.reply(ai_page(note("所有金鑰都已移除。")))
         if self.path == "/password":
             new = q.get("new", "")
             if not 8 <= len(new) <= 100:
-                return self.reply(home_page(note("新密碼應為 8 到 100 個字。", True)))
+                return self.reply(password_page(note("新密碼應為 8 到 100 個字。", True)))
             if not self.check(q.get("old", "")):
-                return self.reply(home_page(note("目前的密碼不對，沒有變更。", True)))
+                return self.reply(password_page(note("目前的密碼不對，沒有變更。", True)))
             set_password(new)
             sessions.clear()
+            drafts.clear()
             sessions[token] = time.time() + SESSION_S
             log("admin: password changed")
-            return self.reply(home_page(note("密碼已變更，其他裝置需要重新登入。")))
+            return self.reply(password_page(note("密碼已變更，其他裝置需要重新登入。")))
         if self.path == "/logout":
             sessions.pop(token, None)
+            drafts.pop(token, None)
             return self.go("s=; Path=/; Max-Age=0")
         self.reply(b"", 404)
 
@@ -159,12 +458,16 @@ def start(address=("", 80)):
 
 
 def selftest():
-    global KEY_FILE, HASH_FILE, default_password, key_problem, log
+    global HASH_FILE, default_password, log, status
+    did = []
+    status = lambda: {"wifi": "家<b>", "signal": "強", "ip": "10.0.0.9", "airplay": True, "playing": False, "volume": 50, "muted": False, "assistant": "可以使用",
+                      "cpu": 0, "temp": 52, "mem": (77 << 20, 487 << 20), "disk": (1 << 30, 4 << 30), "up": 90061}
+    speaker.set_volume, speaker.set_mute = lambda v: did.append(v), lambda on: did.append(on)
     log = lambda *a: None
-    assert key_problem("x\nEVIL=1" + "a" * 20) and key_problem("short")
+    ai.check = lambda cfg: {k: (k != "think" or "broken" not in cfg["openai_key"], "<b>") for k in ai.STEPS}
     with tempfile.TemporaryDirectory() as d:
-        KEY_FILE, HASH_FILE, default_password = d + "/ai.env", d + "/admin_password", lambda: "123456789"
-        key_problem = lambda key: "" if key == "good" * 6 else "bad"
+        ai.CONF, ai.OLD_KEY_FILE = d + "/ai.json", d + "/ai.env"
+        HASH_FILE, default_password = d + "/admin_password", lambda: "123456789"
         server = start(("127.0.0.1", 0))
         jar = {}
 
@@ -178,26 +481,43 @@ def selftest():
             if m:
                 jar["s"] = m[1]
             return int(out.split()[1]), out
-        assert "name=key" not in ask("/")[1]
-        assert ask("/key", key="good" * 6)[0] == 403 and not os.path.exists(KEY_FILE)      # not logged in
+        form = {"mode": "openai", "openai_key": "sEcret-1"}
+        assert not any("class=shell" in ask(p)[1] for p in PAGES) and ask("/status")[0] == 403
+        for path in ("/ai", "/personal", "/forget", "/volume", "/mute", "/sample"):                             # not logged in
+            assert ask(path, **form)[0] == 403 and not os.path.exists(ai.CONF)
         assert ask("/login", pw="wrong")[0] == 403 and "s" not in jar
-        assert ask("/login", pw="123456789")[0] == 303 and "預設密碼" in ask("/")[1]
-        ask("/key", key="nope" * 6)
-        assert not os.path.exists(KEY_FILE)
-        ask("/key", key=" " + "good" * 6 + " ")
-        assert open(KEY_FILE).read() == "GEMINI_API_KEY=" + "good" * 6 + "\n" and os.stat(KEY_FILE).st_mode & 0o777 == 0o600
-        assert "good" * 6 not in ask("/")[1] and "已設定" in ask("/")[1]                    # never shown again
+        assert ask("/login", pw="123456789")[0] == 303 and "初始密碼" in ask("/password")[1] and "還沒設定 AI" in ask("/")[1]
+        assert "請填入 Gemini 金鑰" in ask("/ai", mode="gemini")[1]
+        out = ask("/ai", mode="openai", openai_key="sEcret-broken")[1]
+        assert "<li class=no>" in out and "<li class=yes>" in out and "&lt;b&gt;" in out and "<b></span>" not in out and not os.path.exists(ai.CONF)
+        assert "沒有儲存" in ask("/ai", mode="openai", openai_key="")[1]                     # the key comes from the draft
+        out = ask("/ai", **form)[1]
+        assert "已儲存" in out and "sEcret" not in out and ai.load()["openai_key"] == "sEcret-1"
+        assert "請選擇 AI 服務" in ask("/ai", mode="custom")[1]
+        ask("/ai", mode="openai", openai_key="sk-proj-'B" + "sEcret" * 5)
+        assert "已填 sk-proj-&#x27;B…" in ask("/ai")[1] and "sEcret" not in ask("/ai")[1]
+        assert not any("sEcret" in ask(p)[1] for p in PAGES)
+        assert "家&lt;b&gt;，訊號強" in ask("/")[1] and "可以連線" in json.loads(ask("/status")[1].split("\r\n\r\n")[1])["airplay"]
+        none = live({**dict.fromkeys(status()), "assistant": "可以使用"})
+        assert none["airplay"] == "讀不到" and "讀不到" in none["micnote"] and none["state"]["wifi"] == "no"
+        assert cpu_percent((100, 50), (200, 125)) == 25 and cpu_percent((100, 50), (90, 40)) is None
+        assert none["mem"] == "讀不到" and hardware(status()) == {"cpu": "0%", "temp": "52°C", "mem": "16% (77 / 487 MB)",
+                                                              "disk": "25% (1.0 / 4.0 GB)", "up": "1 天 1 小時"}, hardware(status())
+        ask("/volume", v="70"), ask("/mute", on="1"), ask("/mute", on="0")
+        assert ask("/volume", v="-5")[0] == 400 and did == [70, True, False], did
+        ask("/personal", place=" 高雄市 ", persona="幽默</textarea>")
+        assert ai.load()["place"] == "高雄市" and "幽默</textarea>" not in ask("/personal")[1] and "高雄市" in ai.system(ai.load(), True)
         ask("/password", old="wrong", new="new password")
         assert right("123456789")
         ask("/password", old="123456789", new="new password")
         assert right("new password") and not right("123456789") and "new password" not in open(HASH_FILE).read()
-        assert "name=key" in ask("/")[1] and "name=key" not in ask("/", cookie=False)[1]
+        assert "id=ai" in ask("/ai")[1] and "id=ai" not in ask("/ai", cookie=False)[1]
         ask("/forget", x="1")
-        assert not os.path.exists(KEY_FILE)
+        assert "sEcret" not in open(ai.CONF).read()
         old = jar["s"]
         ask("/logout", x="1")
         jar["s"] = old
-        assert "name=key" not in ask("/")[1]
+        assert "id=ai" not in ask("/ai")[1]
         server.shutdown()
     print("selftest ok")
 

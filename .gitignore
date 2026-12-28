@@ -18,6 +18,7 @@
 
 # Never, wherever they turn up
 ai.env
+ai.json
 *.env
 setup_password
 wpa_supplicant*.conf

@@ -1,7 +1,7 @@
 # Lucia mini X: guide for AI agents
 
-This repo turns a discontinued Lucia Mini smart speaker (MediaTek MT8516) into an AirPlay speaker with a Gemini
-voice assistant, without opening it. You are probably helping an owner do that to their own speaker.
+This repo turns a discontinued Lucia Mini smart speaker (MediaTek MT8516) into an AirPlay speaker with a
+voice assistant (Gemini or OpenAI), without opening it. You are probably helping an owner do that to their own speaker.
 Answer in the owner's language. `README.md` (Traditional Chinese) is the user manual.
 
 Everything here was developed on **one** speaker. Treat every number as something to check, not to assume.
@@ -16,7 +16,7 @@ Everything here was developed on **one** speaker. Treat every number as somethin
 4. **Have a rescue image on the computer before you edit `system_a`** (step 7).
 5. **`OKAY` from this bootloader does not prove data was written.** It ignores sparse FILL chunks. Use
    `tools/fastboot_slim_flash.py`, and verify by reading back.
-6. Never print, commit or upload `ai.env`, Wi-Fi passwords, serial numbers, MAC addresses, or anything in `backup/`.
+6. Never print, commit or upload `ai.json`, `ai.env`, Wi-Fi passwords, serial numbers, MAC addresses, or anything in `backup/`.
    Let the owner type secrets. `.gitignore` is a whitelist; add new public files to it on purpose.
 7. Put changes in `/data`. It is not signature-checked.
 8. If a header, size or hash differs from this file, stop: it may be other firmware.
@@ -76,8 +76,8 @@ printf 'class Operations: pass\nclass LoggingMixIn: pass\nFUSE = None\n' > tools
 On Python 3.9 also add `from __future__ import annotations` as the first line of
 `tools/mtkclient/mtkclient/Library/Exploit/heapbait.py`.
 
-**Check:** `python3 tools/make_simg.py --selftest`, and `--selftest` on each of `assistant.py`, `wifi_setup.py`,
-`admin.py` in `build/lucia_scripts/`, all print `selftest ok`.
+**Check:** `python3 tools/make_simg.py --selftest`, and `--selftest` on each of `assistant.py`, `ai.py`,
+`wifi_setup.py`, `admin.py` in `build/lucia_scripts/`, all print `selftest ok`.
 
 ### 2. Back up (BROM, read-only)
 
@@ -134,14 +134,14 @@ the owner's files are in `/data`. Now also back up what BROM could not, e.g. all
 
 ### 5. Programs
 
-Copy `boot.sh`, `assistant.py`, `wifi_setup.py`, `admin.py`, `boot.wav`, `voice/` to `/data/lucia/`; scripts mode 755.
-Edit `LOCATION` in `assistant.py` (default is Taipei).
+Copy `boot.sh`, `assistant.py`, `ai.py`, `wifi_setup.py`, `admin.py`, `boot.wav`, `voice/` to `/data/lucia/`; scripts mode 755.
+The owner sets their place on the settings page (default is Taipei).
 
 ### 6. Try it before touching `system_a`
 
 Run `/data/lucia/boot.sh` from adb. **Check:** chime plays; SSH works; AirPlay lists "Lucia mini X" and plays; the
 settings page opens at `http://lucia-mini.local`. The first password is in `/data/factory/serial.txt`.
-The owner enters their Gemini key there; then the voice key works. **This is a safe place to stop**: running
+The owner picks an AI service there and enters its key; then the voice key works. **This is a safe place to stop**: running
 `boot.sh` by hand after each power-up avoids step 7 entirely. Tell the owner about that choice.
 
 ### 7. Start at boot (risky: edits `system_a`)
@@ -182,17 +182,25 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | File on the speaker | What |
 |---|---|
 | `boot.sh` | network, permissions, mounts, starts everything; log `/tmp/lucia-boot.log` |
-| `assistant.py` | keys, recording, Gemini, factory reset; starts the other two; log `/tmp/assistant.log` |
+| `ai.py` | the steps hear, think, say on Gemini, OpenAI or any OpenAI-compatible server; settings in `ai.json` |
+| `assistant.py` | keys, recording, playback, factory reset; starts the next two; log `/tmp/assistant.log` |
 | `wifi_setup.py` | open hotspot `Lucia-Setup`, page at `http://10.77.0.1`, spoken prompts |
-| `admin.py` | settings page on port 80, a thread of `assistant.py` |
-| `ai.env`, `wpa_supplicant.conf`, `volume`, `mic_muted`, `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
+| `admin.py` | settings page on port 80, a thread of `assistant.py`; colours and base CSS (light, dark) come from `wifi_setup.py` |
+| `ai.json` (or an old `ai.env` with only `GEMINI_API_KEY=`), `wpa_supplicant.conf`, `volume`, `mic_muted`, `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
 
 - Python standard library only. Run `--selftest` before and after copying; `sh -n` for shell scripts.
 - Apply: `pkill -f '^python3 /data/lucia/assistant.p[y]'`; a loop in `boot.sh` starts it again within 3 s.
   Without the `^` and brackets, pkill also kills your own remote shell.
 - Prompts: edit `VOICE` in `wifi_setup.py`, then run `python3 /data/lucia/wifi_setup.py --make-voice` on the speaker
-  (uses the owner's key). All sentences are recorded in one request, because separate ones sound like different people.
+  (needs a Gemini key). All sentences are recorded in one request, because separate ones sound like different people.
 - Audio must leave the speaker only after the voice key is pressed, and never while muted.
+- The settings page offers only Gemini and OpenAI, by the owner's choice. For a local AI or another OpenAI-compatible server, edit
+  `ai.json`: `"mode": "custom"`, and in each of `hear`, `think`, `say` either `"by": "gemini"`/`"openai"` or `"by": "custom"` with
+  `url` (ending in `/v1`, a LAN IP, not localhost), `model`, `key`. `say` must return 16-bit WAV. Saving AI settings on the page ends this mode.
+- `fake_server()` in `ai.py` is a stand-in for such a server; extend it when you change requests.
+- OpenAI shuts down every `/v1/audio/speech` model on 2027-01-06, so the OpenAI preset speaks through `gpt-audio-1.5`
+  on `/v1/chat/completions`. Check model names against OpenAI's docs before blaming the code.
+- A saved key must only ever go to the server it was entered for (`NoRedirect`).
 - The hotspot has no password. `firewall()` limits it to the setup page; keep that if you add services.
 
 ## Symptoms
@@ -207,9 +215,11 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | A new AirPlay entry after each boot | random `ifb0` MAC; `boot.sh` deletes `ifb0`/`ifb1` |
 | Burst of noise after speech | C2PA data at the end of Gemini audio; `audio_only()` cuts it |
 | Style text is read aloud | it belongs in `speechMetadata.style`, not in the text |
+| Three red blinks when talking | the AI failed or is not set up: read `/tmp/assistant.log`, or press test on the settings page |
 | Flash says OKAY, data unchanged | FILL chunks: use the tools here |
 
 ## Not verified
 
-Any second unit or other firmware; `rootfs_guard.sh restore` on a live speaker; the hotspot firewall and the
+The OpenAI preset and custom servers against real services (only a fake server, and "think" on Gemini's
+OpenAI-compatible endpoint); any second unit or other firmware; `rootfs_guard.sh restore` on a live speaker; the hotspot firewall and the
 password-free hotspot with a real phone; this install from start to finish in this order.

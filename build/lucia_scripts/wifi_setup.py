@@ -4,7 +4,7 @@
 Runs in the Alpine chroot as root; assistant.py starts it (voice key held 5 s, or no Wi-Fi saved).
 ap0 and wlan0 work side by side, so the page stays up while the new network is being tried.
 The old network is only replaced once the new one has an IP address.
-  --make-voice  render the spoken prompts (needs internet)     --selftest
+  --make-voice  render the spoken prompts (needs internet and a Gemini key)     --selftest
 """
 import array, fcntl, hashlib, html, http.server, os, re, secrets, signal, socket, socketserver, subprocess, sys, threading, time, urllib.parse, wave
 
@@ -161,16 +161,33 @@ def try_network(ssid, pw):
         say("fail")
 
 
-CSS = ("body{font:17px system-ui;margin:0 auto;max-width:26em;padding:1.5em;color:#222;background:#f6f6f4}"
-       "h1{font-size:1.4em}label{display:block;margin:1em 0 .3em}select,input,button{font:inherit;width:100%;"
-       "box-sizing:border-box;padding:.7em;border:1px solid #aaa;border-radius:.5em;background:#fff;color:#222}"
-       "button{margin-top:1.4em;background:#0b5c5c;color:#fff;border:0}.err{background:#fde3df;padding:.8em;border-radius:.5em}"
-       ".ok{background:#dcefe3;padding:.8em;border-radius:.5em}h2{font-size:1.1em;margin-top:2em}.plain{background:#fff;color:#222;border:1px solid #aaa}")
+LIGHT = "--bg:#f4f6f9;--card:#fff;--line:#d9dee6;--edge:#78849a;--rail:#cfd6e0;--ink:#1c2430;--soft:#556071;--blue:#1d4ed8;--fill:#1d4ed8;--tint:#e6edfd;--good:#17693a;--goodbg:#e2f3e8;--bad:#b3261e;--badbg:#fce8e6"
+DARK = "--bg:#11151b;--card:#1a2029;--line:#2f3844;--edge:#76839a;--rail:#46525f;--ink:#e7ebf1;--soft:#a7b1bf;--blue:#93b4ff;--fill:#2f62dc;--tint:#22304d;--good:#84d3a0;--goodbg:#17301f;--bad:#ffaaa2;--badbg:#3c1e1c"
+CSS = (":root{color-scheme:light;" + LIGHT + "}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;" + DARK + "}}"
+       ":root[data-theme=dark]{color-scheme:dark;" + DARK + "}" """
+*{box-sizing:border-box}[hidden]{display:none!important}::selection{background:var(--fill);color:#fff}
+body{margin:0;font:1rem/1.55 system-ui,-apple-system,"PingFang TC","Noto Sans TC",sans-serif;color:var(--ink);background:var(--bg);accent-color:var(--fill);caret-color:var(--blue)}
+.solo{max-width:27rem;margin:0 auto;padding:2.5rem 1.25rem}
+h1{font-size:1.5rem;line-height:1.3;margin:0 0 1.25rem;text-wrap:balance}h2{font-size:1.0625rem;margin:2rem 0 .625rem}p{margin:.75rem 0}
+a{color:var(--blue);text-underline-offset:.2em}small,.soft{color:var(--soft);font-size:.875rem}
+label{display:block;margin:1rem 0 .375rem;font-weight:500}
+input,select,textarea,button{font:inherit;color:inherit}
+input:not([type=radio],[type=checkbox],[type=range]),select,textarea{width:100%;min-height:2.75rem;padding:.5rem .75rem;border:1px solid var(--edge);border-radius:.5rem;background:var(--card)}
+select{appearance:none;padding-right:2.5rem;background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2378849a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right .75rem center/1.125rem}
+input::placeholder,textarea::placeholder{color:var(--soft);opacity:1}textarea{display:block;resize:vertical}
+button{min-height:2.75rem;padding:.5rem 1.25rem;border:1px solid var(--fill);border-radius:.5rem;background:var(--fill);color:#fff;font-weight:600;cursor:pointer;transition:filter .15s,background-color .15s}
+button:hover{filter:brightness(1.12)}button:active{filter:brightness(.92)}button:disabled{opacity:.6;cursor:default;filter:none}
+button.plain{background:var(--card);color:var(--ink);border-color:var(--edge)}button.plain:hover{background:var(--tint);filter:none}button.danger{color:var(--bad)}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.ok,.err{padding:.75rem 1rem;border-radius:.5rem;margin:0 0 1.25rem}.ok{background:var(--goodbg);color:var(--good)}.err{background:var(--badbg);color:var(--bad)}
+.solo button{width:100%;margin-top:1.5rem}@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}""")
 
 
-def page(body, refresh="", title="網路設定"):
-    return ("<!doctype html><html lang=zh-Hant><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-            "%s<title>Lucia mini X %s</title><style>%s</style>%s" % (refresh, title, CSS, body)).encode()
+def page(body, refresh="", title="網路設定", head=""):
+    """One look for the hotspot pages here and the settings pages in admin.py."""
+    return ("<!doctype html><html lang=zh-Hant><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "%s<title>Lucia mini X %s</title><style>%s</style>%s%s" % (
+                refresh, title, CSS, head, body if head else "<main class=solo>" + body + "</main>")).encode()
 
 
 def form():
@@ -182,7 +199,7 @@ def form():
                 "<label for=o>找不到時，自行輸入名稱</label><input id=o name=other maxlength=32 autocapitalize=none autocorrect=off>"
                 "<label for=p>Wi-Fi 密碼</label><input id=p name=pw maxlength=63 autocapitalize=none autocorrect=off autocomplete=off>"
                 "<button>連線</button></form><p><a href=/scan>重新搜尋</a>　只支援 2.4 GHz 的 Wi-Fi。</p>"
-                "<p>連上後，可用瀏覽器開 <b>http://lucia-mini.local</b> 填入語音助理的金鑰。"
+                "<p>連上後，可用瀏覽器開 <b>http://lucia-mini.local</b> 設定語音助理。"
                 % ("<p class=err role=alert>%s</p>" % html.escape(state["msg"]) if state["msg"] else "", opts))
 
 
@@ -216,7 +233,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if state["ok"]:
             return self.reply(page("<h1>設定完成</h1><p>Lucia mini X 已經連上網路。這個設定用的 Wi-Fi 會自動關閉，手機會回到原本的網路。</p>"
                                    "<p>要使用語音助理，請在手機回到家裡的網路後，用瀏覽器開 <b>http://%s</b> 或 <b>http://lucia-mini.local</b>，"
-                                   "填入自己的金鑰。" % html.escape(state["ip"])))
+                                   "填入自己的 AI 金鑰。" % html.escape(state["ip"])))
         if state["busy"]:
             return self.reply(page("<h1>連線中…</h1><p>大約需要 10 到 30 秒，請留在這個頁面。",
                                    "<meta http-equiv=refresh content=2>"))
@@ -382,9 +399,9 @@ def script():
 def make_voice():
     """All prompts in a single recording: separate requests come back sounding like different people."""
     sys.path.insert(0, DIR)
-    import assistant as a
+    import ai
     for _ in range(4):
-        parts = split_prompts(b"".join(a.tts(script(), "gemini-3.8-flash-tts")))   # steadier voice than Lite
+        parts = split_prompts(b"".join(ai.gemini_say(ai.load()["gemini_key"], script(), "gemini-3.8-flash-tts")))   # steadier voice than Lite
         if parts:
             return save_voice(parts)
         print("pauses unclear, recording again")
