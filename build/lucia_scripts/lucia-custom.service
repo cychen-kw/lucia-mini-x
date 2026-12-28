@@ -1,0 +1,11 @@
+[Unit]
+Description=Lucia Mini Custom Services (Wi-Fi, SSH, AirPlay)
+After=launcher_6627.service appmainprog.service droproot_setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/data/lucia/boot.sh
+
+[Install]
+WantedBy=multi-user.target

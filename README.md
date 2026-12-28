@@ -1,0 +1,111 @@
+# Lucia mini X
+
+把已停止服務的中華電信 **Lucia Mini（i寶貝）** 智慧音箱，不拆機改造成：
+
+- **AirPlay 音響**
+- **Gemini 語音助理**：按鍵說話，可用 Google 搜尋查天氣、新聞
+- **手機網頁設定 Wi-Fi**：不用 App、不用 SSH
+- **設定後台**：用瀏覽器填入自己的 Gemini 金鑰
+- **SSH Linux 主機**（Alpine Linux，與原廠系統並存）
+
+> **這是業餘的改裝紀錄，只在一台音箱上測試過，不是一鍵安裝。** 操作有機會讓音箱無法開機，請先備份，風險自負。與中華電信、仁寶及 Google 無關。
+
+**要請 AI 代理協助改裝的話，請讓它先讀 [AGENTS.md](AGENTS.md)**，裡面有規則、逐步指令和檢查方式。
+
+## 最重要的一件事：不要把系統分割區掛成可寫
+
+原廠核心每次開機都會檢查 `system_a` 的簽章。**只要用可寫模式掛載過一次，就算什麼都沒改，下次開機就會卡在青色燈**，沒有 Wi-Fi、USB 或 SSH。
+
+`tools/rootfs_guard.sh` 可以在改動前保存被檢查的區塊、改動後還原並檢查。**它顯示 `safe to reboot` 才能重開機。**
+
+## 按鍵
+
+由左到右：
+
+| 按鍵 | 短按 | 長按 |
+|---|---|---|
+| 語音 | 開始說話；回答中再按就停止 | 5 秒：設定 Wi-Fi |
+| 音量－／音量＋ | 調整音量，重開機後保留 | |
+| 靜音 | 麥克風靜音（紅燈） | |
+| 語音＋靜音 | | 10 秒：恢復原廠設定，會先用語音詢問 |
+
+靜音是由程式停止錄音，麥克風硬體並沒有斷電。
+
+## 設定 Wi-Fi
+
+1. 長按語音鍵 5 秒。沒有儲存任何 Wi-Fi 時會自動進入。
+2. 手機連上 `Lucia-Setup`，不需要密碼。
+3. 在跳出的頁面選 Wi-Fi 並輸入密碼。沒有跳出時，用瀏覽器開 `http://10.77.0.1`。
+
+只支援 2.4 GHz，不支援純 WPA3 或需要帳號登入的網路。連線失敗會自動回到原本的 Wi-Fi。
+
+熱點沒有加密，附近的人理論上能攔截設定時輸入的 Wi-Fi 密碼，請設定完就讓它關閉。連上熱點的裝置只能開設定頁，連不到 SSH 和其他服務。
+
+## 設定後台
+
+與音箱在同一個 Wi-Fi 時，用瀏覽器開 `http://lucia-mini.local`（或音箱的 IP）。
+
+- **初始密碼**：音箱的工廠編號，位置在 `/data/factory/serial.txt`。如果那裡不是 8～20 位數字，會改用隨機密碼，存在 `/data/lucia/setup_password`。
+- **Gemini 金鑰**：貼上後會先向 Google 確認可用才儲存，之後不會再顯示；也可以更換或移除。金鑰可到 [Google AI Studio](https://aistudio.google.com/apikey) 申請，費用由該帳號負擔。
+- **變更密碼**：建議第一次登入就改。忘記時可恢復原廠設定，密碼會回到初始密碼，Wi-Fi 和金鑰也會清除。
+
+後台使用未加密的 HTTP，只適合在自己家裡的網路使用，不要開放到網際網路。
+
+## 內容
+
+| 路徑 | 用途 |
+|---|---|
+| `build/lucia_scripts/boot.sh` | 開機腳本：連線、修正權限、啟動各項服務 |
+| `build/lucia_scripts/assistant.py` | 按鍵、語音助理、恢復原廠設定 |
+| `build/lucia_scripts/wifi_setup.py` | 設定熱點與網頁、語音提示 |
+| `build/lucia_scripts/admin.py` | 設定後台 |
+| `build/lucia_scripts/voice/` | 語音提示音檔（由 Gemini 語音模型產生） |
+| `build/lucia_scripts/shairport-sync.conf` | AirPlay 設定 |
+| `tools/mt8516-nand-reader/` | 免拆機、唯讀的 eMMC 讀取工具，需要 [mtkclient](https://github.com/bkerler/mtkclient) 放在 `tools/mtkclient/` |
+| `tools/fastboot_slim_flash.py` | 刷機工具 |
+| `tools/make_simg.py` | 製作可刷入的映像與救援映像 |
+| `tools/rootfs_guard.sh` | 保存、檢查、還原系統簽章區塊 |
+
+三支 Python 程式都能用 `--selftest` 在電腦上自我檢查。
+
+## 安裝概要
+
+需要熟悉 Linux 與刷機。完整指令見 [AGENTS.md](AGENTS.md)。
+
+1. **備份。** 按住音量＋和音量－再插 USB，進入 BROM 模式，用唯讀工具備份分割區表、`nvram`、`misc`、`boot_a`。`/data` 的檔案也必須備份，但目前沒有現成的工具，做法見 AGENTS.md。
+2. **開啟 ADB。** 從自己的 `/data` 備份移除 `retail.flag`，用 `tools/make_simg.py` 做成映像。按住音量＋再插 USB 進入 fastboot，用 `tools/fastboot_slim_flash.py userdata 映像.simg` 寫回。之後 `ADB_LIBUSB=1 adb shell` 就是 root。
+3. **安裝 Alpine。** 把 Alpine Linux 3.20 `armv7` minirootfs 解壓到 `/data/lucia/alpine`，安裝 `shairport-sync avahi openssh dbus alsa-utils python3`。`shairport-sync.conf` 放到 Alpine 的 `/etc/`，自己的 SSH 公鑰放到 `/root/.ssh/authorized_keys`，並關閉密碼登入。
+4. **放入程式。** `boot.sh`、`assistant.py`、`wifi_setup.py`、`admin.py`、`boot.wav`、`voice/` 放到 `/data/lucia/`。
+5. **語音助理的 key。** 在設定後台填入。預設地點是 `assistant.py` 的 `LOCATION`。
+6. **開機自動啟動。** 要在 `system_a` 加入 `lucia-custom.service`，**這一步會破壞簽章**，必須用 `tools/rootfs_guard.sh` 還原並檢查，也要先做好救援映像。還原功能只在映像檔上測試過，沒有把握請不要做，改為每次開機後手動執行 `/data/lucia/boot.sh`。
+
+## 踩過的坑
+
+### 開機與刷機
+
+- **改完系統分割區，當下一切正常，不代表能開機。** 簽章只在開機時檢查，我改完後過了一個多小時重開機，才發現卡在青色燈。
+- 進刷機模式和開機失敗都是青色燈恆亮，要看 USB 裝置編號才分得出來：`0e8d:201c` 是刷機模式。
+- 開不了機時，刷機模式（按住音量＋插 USB）仍然能用。我就是用它寫回 6 個 4 KB 區塊救回來的。
+- 這台的 bootloader 會跳過 sparse 映像的 FILL 區塊，卻仍回報成功，所以請用附的刷機工具。
+- Google 新版的 `fastboot` 會送出這台不回應的指令，然後卡住。
+- 用指令重開機時，關機可能要 90 秒以上，不要急著拔電。
+
+### 聲音
+
+- 喇叭是 `plughw:0,6`、格式 S32；`hw:0,0` 能播放但沒有聲音。
+- 功放音量只接受 10 的倍數，其他值會變成靜音。
+- `shairport-sync` 要設 `use_precision_timing = "no"`，否則一播放就當掉。
+- Gemini 語音的結尾可能附有 C2PA 簽章資料，直接播放會是刺耳的雜訊。
+- 語音提示分開生成時，每句聽起來像不同人。要一次錄完，再依停頓切開。
+- 語氣要放在 `speechMetadata.style`，寫在文字裡會被唸出來。
+
+### 網路與系統
+
+- 原廠程式每次開機都會把 `/data` 的權限改成 775，`boot.sh` 會改回來，否則 SSH 無法啟動。
+- 拔電後可能留下舊的 `dbus.pid`，導致 AirPlay 找不到音箱，所以 `boot.sh` 會先刪除。
+- AirPlay 識別碼取自第一張網卡；`ifb0` 的位址每次開機都隨機，清單會一直多出同名的音箱，所以 `boot.sh` 會移除它。
+- 直接用 `wlan0` 開熱點會失敗。要先對 `/dev/wmtWifi` 寫入 `AP`，它會另外建立 `ap0`，原本的 Wi-Fi 也不會斷。
+
+## 授權
+
+[GPL-3.0](LICENSE)。
