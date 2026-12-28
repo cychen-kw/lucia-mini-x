@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wi-Fi setup prototype: opens the "Lucia-Setup" hotspot (no password) with a captive web page.
+"""Wi-Fi setup prototype: opens the "Lucia-Setup-XXXXXX" hotspot (no password) with a captive web page.
 
 Runs in the Alpine chroot as root; assistant.py starts it (voice key held 5 s, or no Wi-Fi saved).
 ap0 and wlan0 work side by side, so the page stays up while the new network is being tried.
@@ -12,7 +12,8 @@ DIR = "/data/lucia/"
 CONF, NEW_CONF, PASS_FILE = DIR + "wpa_supplicant.conf", DIR + "wpa_supplicant.new", DIR + "setup_password"
 SERIAL_FILE = "/data/factory/serial.txt"
 HOST = "/proc/1/root"                          # Wi-Fi tools live in the stock system
-SSID, IP, NET = "Lucia-Setup", "10.77.0.1", "10.77.0."
+IP, NET = "10.77.0.1", "10.77.0."
+NAME_FILE = DIR + "name"                                  # the owner's name for AirPlay and Bluetooth; boot.sh reads it too
 TIMEOUT_S = 600                                # give up if a working network is saved
 VOICE = {
     "connect": "請用手機連接 Lucia Setup 這個無線網路。",
@@ -55,7 +56,7 @@ def say(*names, wait=False):
                     out.writeframes(f.readframes(f.getnframes()))
     except OSError as e:
         return log("no prompt:", e)
-    player = subprocess.Popen(["aplay", "-q", "-D", "plughw:0,6", "/tmp/say.wav"])
+    player = subprocess.Popen(["aplay", "-q", "-D", "voice", "/tmp/say.wav"])
     if wait:
         player.wait()
 
@@ -63,6 +64,19 @@ def say(*names, wait=False):
 def usable(serial):
     """Digits only: anything else is not a factory number."""
     return serial if re.fullmatch(r"[0-9]{8,20}", serial) else None
+
+
+def hotspot_name(mac=None):
+    """Lucia-Setup- and six characters that tell two speakers apart. They come from the system serial (LCA + Wi-Fi MAC), which is
+    on the air anyway. Never from the factory number: six characters would be enough to work out the first password."""
+    try:
+        if mac is None:
+            with open("/sys/class/net/wlan0/address") as f:
+                mac = f.read()
+        serial = "LCA" + mac.strip().replace(":", "").upper()
+        return "Lucia-Setup-" + hashlib.sha256(serial.encode()).hexdigest()[:6].upper()
+    except OSError:
+        return "Lucia-Setup"
 
 
 def default_password():
@@ -320,7 +334,7 @@ def main():
                 break
             time.sleep(0.5)
         with open(os.open(run + "/hostapd.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            f.write("interface=ap0\ndriver=nl80211\nssid=%s\nhw_mode=g\nchannel=6\nwmm_enabled=1\nieee80211n=1\nauth_algs=1\n" % SSID)
+            f.write("interface=ap0\ndriver=nl80211\nssid=%s\nhw_mode=g\nchannel=6\nwmm_enabled=1\nieee80211n=1\nauth_algs=1\n" % hotspot_name())
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         procs.append(subprocess.Popen(["chroot", HOST, "hostapd", "/run/lucia-setup/hostapd.conf"], **quiet))
         time.sleep(2)
@@ -426,6 +440,7 @@ def selftest():
             "BSS bb(on wlan0)\n\tcapability: ESS (0x1)\n\tsignal: -40.00 dBm\n\tSSID: <b>'x\n"
             "BSS cc(on wlan0)\n\tcapability: ESS Privacy (0x1)\n\tsignal: -50.00 dBm\n\tSSID: w3\n\t\t * Authentication suites: SAE\n"
             "BSS dd(on wlan0)\n\tsignal: -50.00 dBm\n\tSSID: \\x00\\x00\nBSS ee(on wlan0)\n\tsignal: -50.00 dBm\n\tSSID: \n")
+    assert re.fullmatch("Lucia-Setup-[0-9A-F]{6}", hotspot_name("aa:bb:cc:00:11:22\n")) and hotspot_name("aa:bb:cc:00:11:22") != hotspot_name("aa:bb:cc:00:11:23")
     state["nets"] = nets = parse_scan(text)
     assert nets == [(b"<b>'x", -40.0, "open"), (b"w3", -50.0, "unsupported"), ("家 a\\b".encode(), -70.0, "psk")], nets
     assert b"<b>'x" not in form()

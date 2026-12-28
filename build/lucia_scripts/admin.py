@@ -6,12 +6,13 @@ The first password is default_password() from wifi_setup.py (the factory number)
 """
 import copy, glob, hashlib, hmac, html, http.cookies, json, os, re, secrets, shutil, socket, sys, tempfile, threading, time, urllib.parse
 
-import ai
+import ai, bluetooth, media
 import assistant as speaker
-from wifi_setup import DIR, Handler as Base, Server, default_password, host, log, page
+from wifi_setup import DIR, NAME_FILE, Handler as Base, Server, default_password, host, log, page
 
 HASH_FILE = DIR + "admin_password"                               # removed by the factory reset, like ai.CONF
 SESSION_S = 3600
+DEFAULT_NAME = "Lucia mini X"                                     # as in boot.sh
 sessions, slow = {}, threading.Lock()                             # cookie -> expiry
 drafts, testing = {}, threading.Lock()                            # cookie -> settings that failed the test, keys included
 
@@ -111,6 +112,7 @@ def status():
             probe()
         except Exception as e:
             log("admin: status:", type(e).__name__, e)
+    out["bluetooth"] = bluetooth.run["ready"]
     out["assistant"] = "還沒設定 AI" if ai.missing(ai.load()) else "麥克風已靜音" if out["muted"] else "可以使用"
     return out
 
@@ -120,6 +122,8 @@ ICONS = {
     "/ai": "<path d='M4 5h16v11H11l-5 4v-4H4z'/><path d='M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01'/>",
     "/personal": "<circle cx=12 cy=8 r=4 /><path d='M4 21c0-4 3.5-6.5 8-6.5s8 2.500 8 6.500'/>",
     "/password": "<rect x=5 y=11 width=14 height=10 rx=2 /><path d='M8 11V8a4 4 0 0 1 8 0v3'/>",
+    "prev": "<path d='M18 6v12l-9-6zM6 6v12'/>", "next": "<path d='M6 6v12l9-6zM18 6v12'/>",
+    "toggle": "<path class=go d='M8 5v14l11-7z'/><path class=stop d='M8 5v14M16 5v14'/>",
     "yes": "<path d='M5 12.5l4.500 4.500L19 7.500'/>", "no": "<path d='M6.500 6.500l11 11M17.500 6.500l-11 11'/>"}
 VIEWS = {"/": "音箱", "/ai": "AI 服務", "/personal": "個人化", "/password": "密碼"}
 
@@ -143,6 +147,8 @@ main{padding:2.25rem 2.5rem 4rem;width:100%;max-width:49rem}main>h1:not(:first-c
 dl dt{font-weight:600}dl dd{margin:0;display:flex;gap:.5rem;align-items:center}dd:before{content:"";flex:none;width:1.125rem;height:1.125rem;background:var(--good);-webkit-mask:var(--i);mask:var(--i)}
 dd.yes{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E")}dd.no{color:var(--bad);font-weight:600;--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.5 6.5l11 11M17.5 6.5l-11 11'/%3E%3C/svg%3E")}dd.no:before{background:var(--bad)}dd.num{font-variant-numeric:tabular-nums}dd.num:before{content:none}dd.off{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E")}dd.off:before{background:var(--soft)}
 input:disabled{opacity:.5;cursor:default}
+.song{display:flex;gap:.875rem;align-items:center}.song img{border-radius:.375rem;object-fit:cover;flex:none}.song div{min-width:0;overflow-wrap:anywhere}.song small{display:block}
+.keys{display:grid;grid-template-columns:repeat(3,1fr);gap:.625rem}.keys button{display:grid;place-items:center;padding:.5rem}#now.on .go,#now:not(.on) .stop{display:none}
 .vol{display:grid;grid-template-columns:1fr auto;gap:.25rem 1rem;align-items:center}.vol label{margin:0;font-weight:600}.vol output{font-size:1.5rem;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.2}
 input[type=range]{appearance:none;grid-column:1/-1;width:100%;height:2.75rem;margin:0;cursor:pointer;background:none;border-radius:.5rem}
 input[type=range]::-webkit-slider-runnable-track{height:.5rem;border-radius:.25rem;background:linear-gradient(var(--fill),var(--fill)) 0/calc(var(--v)*1%) no-repeat var(--rail)}
@@ -176,11 +182,19 @@ function fail(text){said.textContent=text;said.hidden=false;lost=0}
 function show(s){last=s;
   for(const k in s.state){$(k).textContent=s[k];$(k).className=s.state[k]}
   vol.disabled=s.volume===null;if(!drag)vol.value=s.volume||0;level();
+  const n=s.now,c=$('now'),t=x=>Math.floor(x/60)+':'+String(x%60).padStart(2,'0');c.hidden=!n;if(n){c.classList.toggle('on',n.playing);
+    $('title').textContent=n.title||'未知的歌曲';$('by').textContent=[n.artist,n.album].filter(Boolean).join('，');
+    $('from').textContent=n.source+(n.playing?' 播放中':' 已暫停')+(n.length?'，長度 '+t(n.length):'');
+    $('art').hidden=!n.art;if(n.art&&$('art').dataset.n!=n.art){$('art').dataset.n=n.art;$('art').src='/cover?'+n.art}
+    for(const b of c.querySelectorAll('button'))b.disabled=!n.controls}
+  $('pair').disabled=s.state.bluetooth=='no'||s.pairing>0;$('pair').textContent=s.pairing?'配對中':'開始';
   mic.disabled=s.muted===null;mic.checked=s.muted===false;$('micnote').textContent=s.micnote}
 async function act(path,data){said.hidden=true;const r=await send(path,data);if(path=='/volume')drag=0;if(r.error)fail(r.error);show(r.error?last:r)}
 vol.oninput=()=>{drag=1;level()};vol.onchange=()=>act('/volume',{v:vol.value});
 mic.onchange=()=>act('/mute',{on:mic.checked?0:1});
+$('pair').onclick=()=>act('/pair',{x:1});
 play.onclick=async()=>{play.disabled=true;play.textContent='播放中…';await act('/sample',{x:1});play.disabled=false;play.textContent='播放'};
+for(const b of document.querySelectorAll('.keys button'))b.onclick=()=>act('/media',{do:b.dataset.do});show(last);
 setInterval(async()=>{if(document.hidden||busy)return;try{const r=await fetch('/status');if(r.status==403)location.reload();const s=await r.json();if(busy)return;
   if(lost)said.hidden=true;lost=0;show(s)}catch(e){if(!busy&&(said.hidden||lost)){fail('連不上音箱，正在重試…');lost=1}}},5000);
 }</script>"""
@@ -225,13 +239,16 @@ def hardware(s):
 
 def live(s):
     """status() as the words on the page, and yes, no or off for each row; also what the page's script receives."""
+    bt = ("沒有回應，稍等幾秒會自動重啟", "no") if not s["bluetooth"] else ("配對中，請在手機上選「%s」" % get_name(), "yes") if bluetooth.pairing() else (
+        ("已連線" + ("，" + bluetooth.phone()).rstrip("，"), "yes") if bluetooth.state["addr"] else ("可以連線", "yes"))
     air, muted, hard = s["airplay"], s["muted"], hardware(s)
     return {**{k: v or "讀不到" for k, v in hard.items()},
             "wifi": s["wifi"] + ("，訊號" + s["signal"] if s["signal"] else "") if s["wifi"] else "讀不到", "ip": s["ip"] or "讀不到",
             "airplay": "讀不到" if air is None else "沒有回應，稍等幾秒會自動重啟" if not air else "播放中" if s["playing"] else "可以連線",
-            "assistant": s["assistant"], "volume": s["volume"], "muted": muted,
+            "bluetooth": bt[0], "pairing": bluetooth.pairing(),
+            "assistant": s["assistant"], "volume": s["volume"], "muted": muted, "now": media.now(),
             "micnote": "讀不到麥克風的狀態" if muted is None else "已靜音，按語音鍵也不會錄音" if muted else "開啟中，按語音鍵才會錄音",
-            "state": {**{k: "num" if v else "no" for k, v in hard.items()}, "wifi": "yes" if s["wifi"] else "no", "ip": "yes" if s["ip"] else "no", "airplay": "yes" if air else "no",
+            "state": {**{k: "num" if v else "no" for k, v in hard.items()}, "wifi": "yes" if s["wifi"] else "no", "ip": "yes" if s["ip"] else "no", "airplay": "yes" if air else "no", "bluetooth": bt[1],
                       "assistant": {"可以使用": "yes", "麥克風已靜音": "off"}.get(s["assistant"], "no")}}
 
 
@@ -240,15 +257,19 @@ def speaker_page(msg=""):
     missing, vol, muted = ai.missing(ai.load()), s["volume"], s["muted"]
     return shell("/", (
         "<p class=tip>還沒設定 AI，語音助理不能回答。<a href=/ai>前往設定</a></p>" if missing else "") + (
-        "<p id=said role=alert class=err hidden></p><div class=group><div class=vol><label for=volume>音量</label><output id=level for=volume>%s</output>"
+        "<p id=said role=alert class=err hidden></p><section id=now class=group hidden aria-label=正在播放><div class=song><img id=art alt='' width=56 height=56 hidden>"
+        "<div><b id=title></b><small id=by></small><small id=from></small></div></div><div class=keys>%s</div></section><div class=group><div class=vol><label for=volume>音量</label><output id=level for=volume>%s</output>"
         "<input id=volume type=range min=0 max=100 step=10 value=%s style=--v:%s%s></div>"
         "<div class=row><div><label for=mic>麥克風</label><small id=micnote>%s</small></div><input id=mic type=checkbox role=switch class=switch%s></div>"
-        "<div class=row><div><b>試聽聲音</b><small>用目前設定的聲音唸一句話</small></div><button id=play class=plain%s>播放</button></div></div>"
+        "<div class=row><div><b>試聽聲音</b><small>用目前設定的聲音唸一句話</small></div><button id=play class=plain%s>播放</button></div>"
+        "<div class=row><div><b>藍牙配對</b><small>新手機第一次使用時才需要，開放 3 分鐘</small></div><button id=pair class=plain%s>開始</button></div></div>"
         "<h2>目前狀態</h2><dl class=group>%s</dl><h2>硬體</h2><dl class=group>%s</dl>") % (
+            "".join("<button type=button class=plain data-do=%s aria-label=%s>%s</button>" % (d, t, icon(d)) for d, t in (
+                ("prev", "上一首"), ("toggle", "播放或暫停"), ("next", "下一首"))),
             "讀不到" if vol is None else vol, vol or 0, vol or 0, " disabled" if vol is None else "", s["micnote"],
-            " disabled" if muted is None else "" if muted else " checked", " disabled" if missing else "",
+            " disabled" if muted is None else "" if muted else " checked", " disabled" if missing else "", "" if bluetooth.run["ready"] else " disabled",
             *("".join("<div class=row><dt>%s</dt><dd id=%s class=%s>%s</dd></div>" % (t, k, s["state"][k], esc(s[k])) for k, t in rows) for rows in (
-                (("wifi", "Wi-Fi"), ("ip", "IP 位址"), ("airplay", "AirPlay"), ("assistant", "語音助理")),
+                (("wifi", "Wi-Fi"), ("ip", "IP 位址"), ("airplay", "AirPlay"), ("bluetooth", "藍牙"), ("assistant", "語音助理")),
                 (("cpu", "CPU 使用量"), ("temp", "CPU 溫度"), ("mem", "記憶體"), ("disk", "儲存空間"), ("up", "已開機")))))
         + HOME_JS.replace("LAST", json.dumps(s).replace("<", "\\u003c")), msg)
 
@@ -279,12 +300,30 @@ def ai_page(msg="", draft=None):
            "onsubmit=\"return confirm('要移除所有金鑰嗎？移除後要重新貼上才能使用。')\"><button class='plain danger'>移除所有金鑰</button></form>" if keys else "") + AI_JS, msg)
 
 
+def get_name():
+    try:
+        with open(NAME_FILE) as f:
+            return f.read().strip() or DEFAULT_NAME
+    except OSError:
+        return DEFAULT_NAME
+
+
+def set_name(name):
+    if name == get_name():
+        return
+    ai.write(NAME_FILE, name)
+    speaker.subprocess.run(["killall", "shairport-sync"], stderr=speaker.subprocess.DEVNULL)      # boot.sh starts it again
+    bluetooth.rename()
+    log("admin: name changed")
+
+
 def personal_page(msg=""):
     cfg = ai.load()
-    return shell("/personal", "<form method=post action=/personal><div class='group fields'><div><label for=place>所在地點</label><input id=place name=place maxlength=40 required value='%s' "
+    return shell("/personal", "<form method=post action=/personal><div class='group fields'><div><label for=name>音箱名稱</label><input id=name name=name maxlength=50 required value='%s' "
+                 "aria-describedby=namenote><small id=namenote>手機選擇 AirPlay 或藍牙時看到的名稱。改名會中斷 AirPlay 幾秒</small></div><div><label for=place>所在地點</label><input id=place name=place maxlength=40 required value='%s' "
                  "aria-describedby=placenote><small id=placenote>沒說地點時，用這裡查天氣</small></div><div><label for=persona>助理的個性（可不填）</label>"
                  "<textarea id=persona name=persona rows=4 maxlength=300 placeholder='例如：說話幽默一點，叫我老闆'>%s</textarea></div></div>"
-                 "<div class=actions><button>儲存</button></div></form>" % (esc(cfg["place"]), html.escape(cfg["persona"])), msg)
+                 "<div class=actions><button>儲存</button></div></form>" % (esc(get_name()), esc(cfg["place"]), html.escape(cfg["persona"])), msg)
 
 
 def password_page(msg=""):
@@ -317,11 +356,13 @@ def play_sample():
     if not testing.acquire(blocking=False):
         return "正在測試或播放，請稍後再試。"
     try:
-        if speaker.speaker_busy():
-            return "音箱正在播放其他聲音，停止後再試聽。"
         s = speaker.Session()
         s.cfg = cfg
-        s.speak("你好，我是 Lucia，這是我現在的聲音。", time.time())
+        try:
+            s.hush()
+            s.speak("你好，我是 Lucia，這是我現在的聲音。", time.time())
+        finally:
+            s.done()
         return ""
     except Exception as e:
         log("admin: sample:", type(e).__name__, e)
@@ -347,6 +388,10 @@ class Handler(Base):
     def do_GET(self):
         if self.path in ("/login", "/logout", "/forget"):         # reload after such a form
             return self.go()
+        if self.path.startswith("/cover") and self.token():
+            art = media.state["art"]
+            kind = "image/png" if art[:4] == b"\x89PNG" else "image/jpeg"
+            return self.reply(art, 200 if art else 404, **{"Content-Type": kind, "X-Content-Type-Options": "nosniff"})
         if self.path not in PAGES and self.path != "/status":
             return self.reply(b"", 404)
         if not self.token():
@@ -394,7 +439,7 @@ class Handler(Base):
             if token in sessions:
                 drafts[token] = cfg
             return self.reply(ai_page(results(got), cfg))
-        if self.path in ("/volume", "/mute", "/sample"):
+        if self.path in ("/volume", "/mute", "/sample", "/media", "/pair"):
             try:
                 if self.path == "/volume":
                     if not re.fullmatch(r"\d{1,3}", q.get("v", "")):
@@ -402,6 +447,17 @@ class Handler(Base):
                     speaker.set_volume(int(q["v"]))
                 elif self.path == "/mute":
                     speaker.set_mute(q.get("on") != "0")
+                elif self.path == "/pair":
+                    bluetooth.pair()
+                elif self.path == "/media":
+                    if q.get("do") not in media.COMMANDS:
+                        return self.reply(b"", 400)
+                    try:
+                        media.command(q["do"])
+                    except Exception as e:
+                        log("admin: media:", type(e).__name__, e)
+                        return self.json({"error": "播放音樂的手機或電腦沒有接受，請直接在那邊操作。"})
+                    time.sleep(.7)                                # until the news is back
                 else:
                     err = play_sample()
                     if err:
@@ -411,10 +467,13 @@ class Handler(Base):
                 return self.json({"error": "音箱沒有照做，請再試一次。"})
             return self.json(live(status()))
         if self.path == "/personal":
-            place, persona = (" ".join(q.get(k, "").split()) for k in ("place", "persona"))
+            name, place, persona = (" ".join(q.get(k, "").split()) for k in ("name", "place", "persona"))
+            if not name.isprintable() or not 1 <= len(name.encode()) <= 50:           # AirPlay: 63 bytes, 13 are taken
+                return self.reply(personal_page(note("名稱太長或有不能用的字，中文最多 16 個字。", True)))
             if not 1 <= len(place) <= 40 or len(persona) > 300:
                 return self.reply(personal_page(note("地點請填 1 到 40 個字，個性最多 300 個字。", True)))
             ai.save({**ai.load(), "place": place, "persona": persona})
+            set_name(name)
             return self.reply(personal_page(note("已儲存，下次對話就會套用。")))
         if self.path == "/forget":
             cfg = ai.load()
@@ -458,15 +517,18 @@ def start(address=("", 80)):
 
 
 def selftest():
-    global HASH_FILE, default_password, log, status
+    global HASH_FILE, NAME_FILE, default_password, log, status
     did = []
-    status = lambda: {"wifi": "家<b>", "signal": "強", "ip": "10.0.0.9", "airplay": True, "playing": False, "volume": 50, "muted": False, "assistant": "可以使用",
+    status = lambda: {"wifi": "家<b>", "signal": "強", "ip": "10.0.0.9", "airplay": True, "playing": False, "volume": 50, "muted": False, "assistant": "可以使用", "bluetooth": True,
                       "cpu": 0, "temp": 52, "mem": (77 << 20, 487 << 20), "disk": (1 << 30, 4 << 30), "up": 90061}
     speaker.set_volume, speaker.set_mute = lambda v: did.append(v), lambda on: did.append(on)
     log = lambda *a: None
+    bluetooth.pair, bluetooth.rename = lambda: did.append("pair"), lambda: None
     ai.check = lambda cfg: {k: (k != "think" or "broken" not in cfg["openai_key"], "<b>") for k in ai.STEPS}
     with tempfile.TemporaryDirectory() as d:
         ai.CONF, ai.OLD_KEY_FILE = d + "/ai.json", d + "/ai.env"
+        NAME_FILE = d + "/name"
+        speaker.subprocess = type("Fake", (), {"DEVNULL": 0, "run": lambda *a, **k: did.append("restart")})
         HASH_FILE, default_password = d + "/admin_password", lambda: "123456789"
         server = start(("127.0.0.1", 0))
         jar = {}
@@ -476,14 +538,14 @@ def selftest():
             s = socket.create_connection(server.server_address)
             s.sendall(("%s %s HTTP/1.0\r\nCookie: s=%s\r\nContent-Length: %d\r\n\r\n" % (
                 "POST" if form else "GET", path, jar.get("s", "") if cookie else "", len(r))).encode() + r)
-            out = b"".join(iter(lambda: s.recv(65536), b"")).decode()
+            out = b"".join(iter(lambda: s.recv(65536), b"")).decode("utf-8", "replace")
             m = re.search(r"Set-Cookie: s=([^;]+);", out)
             if m:
                 jar["s"] = m[1]
             return int(out.split()[1]), out
         form = {"mode": "openai", "openai_key": "sEcret-1"}
         assert not any("class=shell" in ask(p)[1] for p in PAGES) and ask("/status")[0] == 403
-        for path in ("/ai", "/personal", "/forget", "/volume", "/mute", "/sample"):                             # not logged in
+        for path in ("/ai", "/personal", "/forget", "/volume", "/mute", "/sample", "/media", "/pair"):           # not logged in
             assert ask(path, **form)[0] == 403 and not os.path.exists(ai.CONF)
         assert ask("/login", pw="wrong")[0] == 403 and "s" not in jar
         assert ask("/login", pw="123456789")[0] == 303 and "初始密碼" in ask("/password")[1] and "還沒設定 AI" in ask("/")[1]
@@ -500,12 +562,25 @@ def selftest():
         assert "家&lt;b&gt;，訊號強" in ask("/")[1] and "可以連線" in json.loads(ask("/status")[1].split("\r\n\r\n")[1])["airplay"]
         none = live({**dict.fromkeys(status()), "assistant": "可以使用"})
         assert none["airplay"] == "讀不到" and "讀不到" in none["micnote"] and none["state"]["wifi"] == "no"
+        media.state.update(active=True, title="</script><b>", art=b"\xff\xd8x", art_id=3)
+        media.command = lambda do: did.append(do)
+        assert "</script><b>" not in ask("/")[1] and json.loads(ask("/status")[1].split("\r\n\r\n")[1])["now"]["art"] == 3
+        assert "image/jpeg" in ask("/cover?3")[1] and ask("/cover?3", cookie=False)[0] == 404 and ask("/media", do="../x")[0] == 400
+        ask("/media", do="next")
+        assert did.pop() == "next"
+        media.state.update(active=False)
         assert cpu_percent((100, 50), (200, 125)) == 25 and cpu_percent((100, 50), (90, 40)) is None
         assert none["mem"] == "讀不到" and hardware(status()) == {"cpu": "0%", "temp": "52°C", "mem": "16% (77 / 487 MB)",
                                                               "disk": "25% (1.0 / 4.0 GB)", "up": "1 天 1 小時"}, hardware(status())
+        ask("/pair", x="1")
+        assert did.pop() == "pair"
         ask("/volume", v="70"), ask("/mute", on="1"), ask("/mute", on="0")
         assert ask("/volume", v="-5")[0] == 400 and did == [70, True, False], did
-        ask("/personal", place=" 高雄市 ", persona="幽默</textarea>")
+        ask("/personal", name=" 客廳's  <b> ", place=" 高雄市 ", persona="幽默</textarea>")
+        assert get_name() == "客廳's <b>" and did[-1] == "restart" and "客廳&#x27;s &lt;b&gt;" in ask("/personal")[1]
+        assert "名稱太長" in ask("/personal", name="長" * 17, place="台北")[1] and "名稱太長" in ask("/personal", place="台北")[1]
+        ask("/personal", name="客廳's <b>", place="高雄市", persona="幽默</textarea>")
+        assert did.count("restart") == 1                                                    # same name: AirPlay goes on
         assert ai.load()["place"] == "高雄市" and "幽默</textarea>" not in ask("/personal")[1] and "高雄市" in ai.system(ai.load(), True)
         ask("/password", old="wrong", new="new password")
         assert right("123456789")

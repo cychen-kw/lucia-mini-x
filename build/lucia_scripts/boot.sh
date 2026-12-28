@@ -32,6 +32,8 @@ fi
 # Ensure ALSA speaker path is unmuted and at a comfortable volume
 amixer sset "O03 I05" on 2>/dev/null || true
 amixer sset "O04 I06" on 2>/dev/null || true
+amixer sset "O03 I07" on 2>/dev/null || true     # second channel: the voice, see asound.conf
+amixer sset "O04 I08" on 2>/dev/null || true
 amixer sset "I2S O03_O04" on 2>/dev/null || true
 amixer sset "Master" on 2>/dev/null || true
 amixer sset "Master Switch X" on 2>/dev/null || true
@@ -77,7 +79,7 @@ chroot "$ALP" /bin/sh -c "
     sleep 1
     /usr/sbin/sshd
     # Both restart on exit; the assistant kills shairport-sync to take over the speaker
-    setsid sh -c 'while :; do shairport-sync -c /etc/shairport-sync.conf; sleep 2; done' >/tmp/shairport.log 2>&1 </dev/null &
+    setsid sh -c 'while :; do N=\$(cat /data/lucia/name 2>/dev/null); shairport-sync -c /etc/shairport-sync.conf -a \"\${N:-Lucia mini X}\"; sleep 2; done' >/tmp/shairport.log 2>&1 </dev/null &
     setsid sh -c 'while :; do python3 /data/lucia/assistant.py; sleep 3; done' >/tmp/assistant.log 2>&1 </dev/null &
 "
 
@@ -85,7 +87,7 @@ chroot "$ALP" /bin/sh -c "
 chroot "$ALP" /bin/sh -c '
     for i in $(seq 1 30); do
         if ip -4 addr show wlan0 | grep -q "inet " && netstat -ltn | grep -q ":5000 "; then
-            timeout 10 aplay -q -D plughw:0,6 /data/lucia/boot.wav
+            timeout 10 aplay -q -D voice /data/lucia/boot.wav
             break
         fi
         sleep 1

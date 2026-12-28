@@ -47,7 +47,9 @@ After the install, `ssh root@lucia-mini.local` lands in an **Alpine chroot**, no
 
 - Stock: Yocto, Linux 4.4.22, systemd, 512 MB RAM. eMMC sectors: `system_a` starts at 68608 (642 MiB),
   `userdata` at 2698240 (617072 blocks of 4 KiB, `/dev/mmcblk0p10`).
-- Speaker: ALSA `plughw:0,6`, S32. `hw:0,0` plays without error but is silent. Mics: `hw:0,1`, 6 channels, S32, 16 kHz.
+- Speaker: `hw:0,6` (DL1, music) and `hw:0,9` (DL2, voice; needs the switches `O03 I07` and `O04 I08`, set in `boot.sh`), S32. They mix
+  in hardware, but only at one rate (44.1 kHz). Use the names `music` and `voice` from `asound.conf`. Do not switch off `O03 I05` or `O04 I06`
+  while music plays: the amp stays silent afterwards. To mute, set the control `Music` to 0. `hw:0,0` plays without error but is silent. Mics: `hw:0,1`, 6 channels, S32, 16 kHz.
 - Amp volume `TAS5782M DAC Master` accepts only 0, 10, ... 100. Any other value mutes.
 - Keys: voice 30, mute 50, Vol+ 115 on `/dev/input/event2`; Vol- 114 on `event3`.
 - Wi-Fi is 2.4 GHz here. `echo AP > /dev/wmtWifi` creates `ap0` next to `wlan0`; hostapd on `wlan0` fails.
@@ -76,7 +78,7 @@ printf 'class Operations: pass\nclass LoggingMixIn: pass\nFUSE = None\n' > tools
 On Python 3.9 also add `from __future__ import annotations` as the first line of
 `tools/mtkclient/mtkclient/Library/Exploit/heapbait.py`.
 
-**Check:** `python3 tools/make_simg.py --selftest`, and `--selftest` on each of `assistant.py`, `ai.py`,
+**Check:** `python3 tools/make_simg.py --selftest`, and `--selftest` on each of `assistant.py`, `ai.py`, `media.py`, `bluetooth.py`,
 `wifi_setup.py`, `admin.py` in `build/lucia_scripts/`, all print `selftest ok`.
 
 ### 2. Back up (BROM, read-only)
@@ -127,14 +129,14 @@ the owner's files are in `/data`. Now also back up what BROM could not, e.g. all
    `ctrl_interface=/tmp/wpa_supplicant`. Connect as `boot.sh` does (`wpa_supplicant`, then `udhcpc`).
 3. Bind-mount `/proc /sys /dev /dev/pts /data` into it and write `etc/resolv.conf` as `boot.sh` does, then in the chroot:
    `apk add shairport-sync avahi dbus openssh alsa-utils python3 curl` and `ssh-keygen -A`.
-4. `shairport-sync.conf` goes to Alpine's `/etc/`. In `/etc/avahi/avahi-daemon.conf` under `[server]` set
+4. `shairport-sync.conf` and `asound.conf` go to Alpine's `/etc/`. In `/etc/avahi/avahi-daemon.conf` under `[server]` set
    `host-name=lucia-mini`, `use-ipv6=no`, `allow-interfaces=wlan0`.
 5. The owner's public key goes to `/root/.ssh/authorized_keys`; set `PermitRootLogin prohibit-password` and
    `PasswordAuthentication no`.
 
 ### 5. Programs
 
-Copy `boot.sh`, `assistant.py`, `ai.py`, `wifi_setup.py`, `admin.py`, `boot.wav`, `voice/` to `/data/lucia/`; scripts mode 755.
+Copy `boot.sh`, `assistant.py`, `ai.py`, `media.py`, `bluetooth.py`, `wifi_setup.py`, `admin.py`, `boot.wav`, `voice/` to `/data/lucia/`; scripts mode 755.
 The owner sets their place on the settings page (default is Taipei).
 
 ### 6. Try it before touching `system_a`
@@ -184,9 +186,11 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | `boot.sh` | network, permissions, mounts, starts everything; log `/tmp/lucia-boot.log` |
 | `ai.py` | the steps hear, think, say on Gemini, OpenAI or any OpenAI-compatible server; settings in `ai.json` |
 | `assistant.py` | keys, recording, playback, factory reset; starts the next two; log `/tmp/assistant.log` |
-| `wifi_setup.py` | open hotspot `Lucia-Setup`, page at `http://10.77.0.1`, spoken prompts |
+| `media.py` | song, remote control and shared volume for AirPlay (metadata pipe of shairport-sync, DACP) and Bluetooth; decides who gets the speaker; a thread of `assistant.py` |
+| `bluetooth.py` | drives the stock `btservice` through its client `btmw-rpc-test` on a pty; writes a drop-in to `/run` so that it plays to `hw:0,6` |
+| `wifi_setup.py` | open hotspot `Lucia-Setup-XXXXXX` (hash of the Wi-Fi MAC; never derive it from the factory number, which is the first password), page at `http://10.77.0.1`, spoken prompts |
 | `admin.py` | settings page on port 80, a thread of `assistant.py`; colours and base CSS (light, dark) come from `wifi_setup.py` |
-| `ai.json` (or an old `ai.env` with only `GEMINI_API_KEY=`), `wpa_supplicant.conf`, `volume`, `mic_muted`, `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
+| `ai.json` (or an old `ai.env` with only `GEMINI_API_KEY=`), `wpa_supplicant.conf`, `volume`, `mic_muted`, `name` (for AirPlay and Bluetooth), `bluetooth` (phones allowed to connect), `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
 
 - Python standard library only. Run `--selftest` before and after copying; `sh -n` for shell scripts.
 - Apply: `pkill -f '^python3 /data/lucia/assistant.p[y]'`; a loop in `boot.sh` starts it again within 3 s.
@@ -201,6 +205,12 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 - OpenAI shuts down every `/v1/audio/speech` model on 2027-01-06, so the OpenAI preset speaks through `gpt-audio-1.5`
   on `/v1/chat/completions`. Check model names against OpenAI's docs before blaming the code.
 - A saved key must only ever go to the server it was entered for (`NoRedirect`).
+- `btservice` crashes if its client gets commands before it prints `running.`, or when the client is replaced: restart both, as `session()` does.
+- The stock `libbluetooth.default.so` does not tell phones that their volume can be sent. `bluetooth.py` writes a patched copy to `/run/lucia-bt`
+  (`PATCH`, nine words; `LD_LIBRARY_PATH` in the drop-in). If the library differs, it is used unpatched and phone and speaker volume stay separate.
+- To see what `btservice` does: a second drop-in that sends its output to a file in `/run`, and `BtSnoopLogOutput=true` in
+  `/data/misc/bluedroid/bt_stack.conf`. Undo both afterwards; the logs contain phone addresses.
+- The stock Bluetooth is discoverable as `8516_yocto_turnkey` until `bluetooth.py` has run once.
 - The hotspot has no password. `firewall()` limits it to the setup page; keep that if you add services.
 
 ## Symptoms
@@ -208,7 +218,7 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | Symptom | Cause |
 |---|---|
 | Solid cyan, USB ID absent or not `201c`/`0003` | `system_a` check failed: flash the rescue image |
-| Plays but silent | wrong device (`plughw:0,6`), or volume not a multiple of 10 |
+| Plays but silent | wrong device (see hardware facts), or volume not a multiple of 10 |
 | shairport-sync segfaults on play | needs `use_precision_timing = "no"` |
 | SSH refused after boot | stock `droproot_setup.sh` makes `/data` 775 at every boot; `boot.sh` must undo it after `ipcd` starts |
 | avahi or dbus will not start | stale `/run/dbus/dbus.pid` |
@@ -223,3 +233,5 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 The OpenAI preset and custom servers against real services (only a fake server, and "think" on Gemini's
 OpenAI-compatible endpoint); any second unit or other firmware; `rootfs_guard.sh restore` on a live speaker; the hotspot firewall and the
 password-free hotspot with a real phone; this install from start to finish in this order.
+Bluetooth was tried with one Android phone only (sound and volume in both directions). Not tried: iPhone, pairing with the 5 s press,
+pause and resume around the voice key, the change between AirPlay and Bluetooth, previous/next on the settings page, a reboot with this `boot.sh`.

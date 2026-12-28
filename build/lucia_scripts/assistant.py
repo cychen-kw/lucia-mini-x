@@ -3,10 +3,10 @@
 
 Audio leaves the device only after the voice key is pressed, never while muted.
 """
-import array, fcntl, io, math, os, select, struct
+import array, fcntl, io, math, os, re, select, struct
 import subprocess, sys, threading, time, wave
 
-import ai
+import ai, bluetooth, media
 
 MUTE_FILE = "/data/lucia/mic_muted"
 VOL_FILE = "/data/lucia/volume"         # boot.sh restores it
@@ -26,7 +26,7 @@ OFF, RED, GREEN, BLUE, ORANGE = 0x00, 0x01, 0x04, 0x10, 0x05
 HOLD_S = 5                            # voice key held this long = Wi-Fi setup
 RESET_S, CONFIRM_S = 10, 20           # voice + mute held this long = factory reset; time to confirm
 # Everything the owner put in. Programs and SSH access stay; the settings page is back to its first password.
-USER_FILES = ("wpa_supplicant.conf", "wpa_supplicant.new", "volume", "volume.tmp", "mic_muted",
+USER_FILES = ("wpa_supplicant.conf", "wpa_supplicant.new", "volume", "volume.tmp", "mic_muted", "name", "name.tmp", "bluetooth", "bluetooth.tmp",
               "ai.env", "ai.json", "ai.json.tmp",
               "admin_password", "admin_password.tmp")
 KEY_VOICE, KEY_MUTE, KEY_DOWN, KEY_UP = 30, 50, 114, 115
@@ -70,7 +70,14 @@ def set_mute(on):
     log("muted" if on else "unmuted")
 
 
+def music(on):
+    """AirPlay and Bluetooth keep running, only silently: closing their channel would drop the connection."""
+    subprocess.run(["amixer", "-q", "cset", "name=Music", "255" if on else "0"], stderr=subprocess.DEVNULL)   # none before the first song
+    log("music on" if on else "music silent")
+
+
 def speaker_busy():
+    """AirPlay or Bluetooth is playing."""
     with open(SPK_STATUS) as f:
         return not f.read().startswith("closed")
 
@@ -80,10 +87,39 @@ def get_volume():
     return VOL_REG.get(int(out.rsplit("values=", 1)[1].split()[0]), 50)
 
 
-def set_volume(new):
+def tone(hz=880, ms=70):
+    """48 kHz, 32-bit, mono, faded at both ends so that it does not click."""
+    n = 48 * ms
+    return struct.pack("<%di" % n, *(int(2**31 * .25 * math.sin(2 * math.pi * hz * i / 48000) * min(1, i / 480, (n - i) / 480)) for i in range(n)))
+
+
+TONE = bytes(4 * 4800) + tone()                       # let the amp wake up first
+
+
+TONES = {"pairing": TONE + tone(660, 120) + tone(990, 160), "connected": TONE[:19200] + tone(990, 120) + tone(1320, 200)}
+
+
+def beep(data=TONE, last=[None]):
+    """One tone per volume step, also over music."""
+    try:
+        if last[0] and last[0].poll() is None:            # the next step came quickly
+            last[0].kill()
+            last[0].wait()
+        last[0] = subprocess.Popen(["aplay", "-q", "-D", "voice", "-t", "raw", "-f", "S32_LE", "-r", "48000", "-c", "1"], stdin=subprocess.PIPE)
+        last[0].stdin.write(data)
+        last[0].stdin.close()
+    except OSError as e:
+        log("beep:", e)
+
+
+def set_volume(new, quiet=False):
+    """quiet: the sender changed it, so no tone and nothing to send back."""
     new = max(0, min(100, round(new / 10) * 10))
     subprocess.run(["amixer", "-q", "cset", "name=" + VOL_CTL, str(new)], check=True)
     log("volume", new)
+    if not quiet:
+        beep()
+        media.tell_volume(new)
     try:
         with open(VOL_FILE + ".tmp", "w") as f:       # write + rename: safe if the plug is pulled
             f.write("%d\n" % new)
@@ -140,6 +176,7 @@ def upsample(pcm, prev):
 
 class Session(threading.Thread):
     history = []                      # [(time, user turn, answer)]
+    talking = None                    # who made the music silent last
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -168,13 +205,14 @@ class Session(threading.Thread):
                     led(RED); time.sleep(0.2); led(OFF); time.sleep(0.2)
         finally:
             self.cancel()
+            self.done()
 
     def converse(self):
         self.cfg = ai.load()
         if ai.missing(self.cfg):
             raise RuntimeError("AI is not set up yet")
         led(BLUE)
-        self.stop_airplay()
+        self.hush()
         wav = self.record()
         if not wav or self.cancelled:
             return
@@ -184,6 +222,23 @@ class Session(threading.Thread):
         log("answer after %.1fs, %d chars" % (time.time() - t, len(reply)))
         if not self.cancelled:
             self.speak(reply, t)
+
+    def hush(self):
+        Session.talking = self
+        if speaker_busy():
+            music(False)
+            with open(SPK_STATUS) as f:                      # what is already on its way to the speaker
+                left = re.search(r"delay +: (\d+)", f.read())
+            time.sleep(min(int(left[1]) / 44100, 1) if left else 0)
+        else:
+            music(False)                                     # it may start meanwhile
+        media.pause()
+
+    def done(self):
+        if Session.talking is self:                          # not when the next one has begun
+            Session.talking = None
+            music(True)
+            media.resume()
 
     def stop_airplay(self):
         if speaker_busy():
@@ -237,7 +292,7 @@ class Session(threading.Thread):
             if p is None:
                 log("speaking after %.1fs" % (time.time() - t0))
                 led(GREEN)
-                p = self.spawn("aplay", "-q", "-D", "plughw:0,6", "-t", "raw", "-f", "S32_LE",
+                p = self.spawn("aplay", "-q", "-D", "voice", "-t", "raw", "-f", "S32_LE",
                                "-r", "48000", "-c", "1", stdin=subprocess.PIPE)
                 p.stdin.write(bytes(4 * 4800))               # let the amp wake up
             pcm = rest + data
@@ -285,17 +340,22 @@ class Buttons:
         elif t - self.held.get(KEY_VOICE, t) >= HOLD_S:
             self.held.clear()
             return "setup"
+        elif t - self.held.get(KEY_UP, t) >= HOLD_S:
+            self.held.clear()
+            return "pair"
 
 
 def factory_reset():
     import admin
     log("factory reset")
+    bluetooth.forget()
     subprocess.run(["chroot", "/proc/1/root", "killall", "wpa_supplicant", "udhcpc"])
     subprocess.run(["chroot", "/proc/1/root", "ifconfig", "wlan0", "0.0.0.0"])
     for name in USER_FILES:
         if os.path.exists("/data/lucia/" + name):
             os.remove("/data/lucia/" + name)
     os.sync()
+    subprocess.run(["killall", "shairport-sync"])     # comes back with the first name
     Session.history = []
     admin.sessions.clear()
     admin.drafts.clear()
@@ -309,6 +369,7 @@ def main():
     try:
         import admin
         admin.start()
+        media.start(admin.get_name, lambda kind: beep(TONES[kind]), get=get_volume, set=lambda new: set_volume(new, True), busy=speaker_busy)
     except Exception as e:                            # buttons must work without the settings page
         log("settings page:", type(e).__name__, e)
     apply_mute()
@@ -316,10 +377,12 @@ def main():
     fmt = "llHHi"
     size, buttons = struct.calcsize(fmt), Buttons()
     session = setup = None
+    before = 0                                        # volume before the key that may become a long press
 
     def quiet():
         if session:
             session.cancel()
+        media.pause()
         Session.stop_airplay(None)
 
     def start_setup():
@@ -327,6 +390,7 @@ def main():
         quiet()
         return subprocess.Popen(["python3", "/data/lucia/wifi_setup.py"])
 
+    music(True)                                              # after a crash in the middle of an answer
     log("ready, muted" if muted() else "ready")
     if not os.path.exists("/data/lucia/wpa_supplicant.conf"):
         setup = start_setup()
@@ -338,6 +402,8 @@ def main():
             led(RED if blink else OFF)
         elif in_setup:
             led(BLUE if blink else OFF)
+        elif bluetooth.pairing() and not active:
+            led(BLUE if blink else RED)
         elif not active:
             led(RED if muted() else OFF)
         actions = []
@@ -353,7 +419,12 @@ def main():
             active = session and session.is_alive() and not session.cancelled
             try:
                 if act in ("up", "down"):
+                    before = get_volume()
                     set_volume(get_volume() + (10 if act == "up" else -10))
+                elif act == "pair":
+                    set_volume(before, True)          # the press also counted as one step up
+                    media.tell_volume(before)
+                    bluetooth.pair()
                 elif act == "mute":
                     set_mute(not muted())
                     if muted() and active:
@@ -411,6 +482,15 @@ def selftest():
     assert r == "done" and n > 98, (r, n)
     assert run(quiet[:20] + [-30] + quiet)[0] == "nothing"    # a single click
     assert run([-50, -40] * 400) == ("done", 300)     # never quiet: capped
+    global music, speaker_busy
+    did, music, speaker_busy = [], lambda on: did.append(on), lambda: False
+    one, two = Session(), Session()
+    one.hush(), two.hush(), one.done()
+    assert did == [False, False]                      # an interrupted answer must not turn the music on in the next question
+    two.done()
+    assert did[-1] is True and Session.talking is None
+    t = struct.unpack("<3360i", tone())
+    assert t[0] == 0 and 2**28 < max(t) <= 2**29 and abs(t[-1]) < 2**24
     out, prev = upsample(struct.pack("<hh", 100, -32768), 0)
     assert struct.unpack("<4i", out) == (100 * 32768, 100 * 65536, -32668 * 32768, -2**31) and prev == -32768
     assert to_wav([2.0**24, -2.0**20] * 10)[:4] == b"RIFF"
@@ -427,6 +507,7 @@ def selftest():
     assert keys((1, V), (2, -V)) == ["voice"]
     assert keys((1, V), (8, -V)) == ["voice", "setup"]
     assert keys((1, M), (9, -M)) == ["mute"]
+    assert keys((1, U), (8, -U)) == ["up", "pair"] and keys((1, U), (3, -U)) == ["up"]
     assert keys((1, M), (1, V), (6, -M), (20, -V)) == ["mute", "mute"]              # let go early: nothing
     assert keys((1, V), (3, M), (6, -M), (20, -V)) == ["voice", "cancel"]
     ask = [(1, V), (1, M), (13, -M), (13, -V)]
