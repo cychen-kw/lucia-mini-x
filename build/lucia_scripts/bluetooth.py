@@ -91,7 +91,7 @@ def forget():
 
 def pairing():
     """Seconds left."""
-    return max(0, int(run["until"] - time.time()))
+    return max(0, int(run["until"] - time.monotonic()))
 
 
 def pair(on=True):
@@ -99,7 +99,7 @@ def pair(on=True):
         raise RuntimeError("Bluetooth is not ready")
     if on or run["until"]:
         log("pairing open" if on else "pairing closed")
-        run["until"] = time.time() + PAIR_S if on else 0
+        run["until"] = time.monotonic() + PAIR_S if on else 0
         send("GAP set_conn_disc 1 %d" % on)
     if on:
         hooks["tones"]("pairing")
@@ -265,7 +265,7 @@ def session():
     tty.setraw(slave)
     p = subprocess.Popen(["chroot", HOST, "/usr/bin/btmw-rpc-test"], stdin=slave, stdout=slave, stderr=slave, env=dict(os.environ, HOME="/tmp"))
     os.close(slave)
-    begin = time.time()
+    begin = time.monotonic()                                  # time.time() leaps when the clock is set after a start
     try:
         for line in lines(master):
             if run["ready"]:
@@ -284,7 +284,7 @@ def session():
             elif line and "running." in line:                 # commands before this crash the service
                 run.update(fd=master, ready=True)
                 threading.Thread(target=set_up, daemon=True).start()          # goes on reading meanwhile
-            elif time.time() - begin > 20:
+            elif time.monotonic() - begin > 20:
                 raise RuntimeError("the client did not start")
     except OSError:
         pass

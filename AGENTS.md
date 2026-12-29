@@ -53,7 +53,8 @@ After the install, `ssh root@lucia-mini.local` lands in an **Alpine chroot**, no
 - Amp volume `TAS5782M DAC Master` accepts only 0, 10, ... 100. Any other value mutes.
 - Keys: voice 30, mute 50, Vol+ 115 on `/dev/input/event2`; Vol- 114 on `event3`.
 - Wi-Fi is 2.4 GHz here. `echo AP > /dev/wmtWifi` creates `ap0` next to `wlan0`; hostapd on `wlan0` fails.
-- A software reboot may take 90-105 s to shut down, then about 15 s to boot. Wait before calling it dead.
+- A software reboot used to take 90 s to shut down, because the stock `appmainprog` ignores the stop signal. `boot.sh` sets its limit to 10 s for
+  the next shutdown. Then about 15 s to boot. Without that setting, wait 2 minutes before calling it dead.
 - Boot check: the kernel hashes MiB 0, 2, ... 18 of `system_a` plus 50 bytes of the `EXTC` header behind the file
   system, and compares with an RSA signature. Known good SHA-256 on our unit:
   `99bcff267062fe89811981b10a5e6dafa64b80917838bc686708337f2696d911`.
@@ -142,7 +143,7 @@ The owner sets their place on the settings page (default is Taipei).
 ### 6. Try it before touching `system_a`
 
 Run `/data/lucia/boot.sh` from adb. **Check:** chime plays; SSH works; AirPlay lists "Lucia mini X" and plays; the
-settings page opens at `http://lucia-mini.local`. The first password is in `/data/factory/serial.txt`.
+settings page opens at `http://lucia-mini.local`. The first password is `00000000`; ask the owner to change it at once, since anyone on their network can log in until then.
 The owner picks an AI service there and enters its key; then the voice key works. **This is a safe place to stop**: running
 `boot.sh` by hand after each power-up avoids step 7 entirely. Tell the owner about that choice.
 
@@ -188,7 +189,7 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | `assistant.py` | keys, recording, playback, factory reset; starts the next two; log `/tmp/assistant.log` |
 | `media.py` | song, remote control and shared volume for AirPlay (metadata pipe of shairport-sync, DACP) and Bluetooth; decides who gets the speaker; a thread of `assistant.py` |
 | `bluetooth.py` | drives the stock `btservice` through its client `btmw-rpc-test` on a pty; writes a drop-in to `/run` so that it plays to `hw:0,6` |
-| `wifi_setup.py` | open hotspot `Lucia-Setup-XXXXXX` (hash of the Wi-Fi MAC; never derive it from the factory number, which is the first password), page at `http://10.77.0.1`, spoken prompts |
+| `wifi_setup.py` | open hotspot `Lucia-Setup-XXXXXX` (hash of the Wi-Fi MAC), page at `http://10.77.0.1`, spoken prompts |
 | `admin.py` | settings page on port 80, a thread of `assistant.py`; colours and base CSS (light, dark) come from `wifi_setup.py` |
 | `ai.json` (or an old `ai.env` with only `GEMINI_API_KEY=`), `wpa_supplicant.conf`, `volume`, `mic_muted`, `name` (for AirPlay and Bluetooth), `bluetooth` (phones allowed to connect), `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
 
@@ -225,6 +226,8 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | A new AirPlay entry after each boot | random `ifb0` MAC; `boot.sh` deletes `ifb0`/`ifb1` |
 | Burst of noise after speech | C2PA data at the end of Gemini audio; `audio_only()` cuts it |
 | Style text is read aloud | it belongs in `speechMetadata.style`, not in the text |
+| Short orange flash every 2 s | no Wi-Fi for 10 s or more; steady orange is "thinking" |
+| Answers with gaps, `underrun` in `/tmp/assistant.log` | Wi-Fi was slow: ping the router from the speaker. `steady()` holds the speech back in that case |
 | Three red blinks when talking | the AI failed or is not set up: read `/tmp/assistant.log`, or press test on the settings page |
 | Flash says OKAY, data unchanged | FILL chunks: use the tools here |
 

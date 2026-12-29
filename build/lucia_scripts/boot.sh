@@ -26,6 +26,10 @@ if [ -f /data/lucia/wpa_supplicant.conf ]; then     # otherwise assistant.py ope
     udhcpc -i wlan0 -b -p /run/udhcpc.wlan0.pid -t 10
 fi
 
+# The stock appmainprog ignores the request to stop, so every reboot waited 90 s for it. In memory only.
+D=/run/systemd/system/appmainprog.service.d
+mkdir -p $D && printf "[Service]\nTimeoutStopSec=10\n" > $D/lucia.conf && systemctl daemon-reload
+
 # Sync time in background once network is up
 (sleep 3 && ntpdate -u pool.ntp.org 2>/dev/null || true) &
 
@@ -39,7 +43,7 @@ amixer sset "Master" on 2>/dev/null || true
 amixer sset "Master Switch X" on 2>/dev/null || true
 # Only multiples of 10 work; any other value mutes the amp. 70 = stock level.
 VOL=$(cat /data/lucia/volume 2>/dev/null)     # last volume, saved by assistant.py
-case "$VOL" in 0|[1-9]0|100) ;; *) VOL=50 ;; esac     # 50 = default
+case "$VOL" in 0|[1-4]0) ;; *) VOL=50 ;; esac     # 50 = default, and the most after a start: power may come back at night
 amixer sset "TAS5782M DAC Master" "$VOL" 2>/dev/null || true
 
 # Mount Alpine chroot
@@ -57,7 +61,7 @@ if ! grep -q " $ALP/" /proc/mounts; then
 fi
 chown 0:0 /data/lucia /data/lucia/*.*
 chmod 755 /data/lucia /data/lucia/boot.sh
-chmod 600 /data/lucia/ai.env /data/lucia/ai.json /data/lucia/admin_password /data/lucia/wpa_supplicant.conf /data/lucia/setup_password 2>/dev/null
+chmod 600 /data/lucia/ai.env /data/lucia/ai.json /data/lucia/admin_password /data/lucia/wpa_supplicant.conf 2>/dev/null
 for d in proc sys dev dev/pts; do
     grep -q " $ALP/$d " /proc/mounts || mount --bind "/$d" "$ALP/$d"
 done
@@ -88,16 +92,17 @@ chroot "$ALP" /bin/sh -c '
     for i in $(seq 1 30); do
         if ip -4 addr show wlan0 | grep -q "inet " && netstat -ltn | grep -q ":5000 "; then
             timeout 10 aplay -q -D voice /data/lucia/boot.wav
-            break
+            exit 0
         fi
         sleep 1
     done
-'
-
-# Soft green blink once to indicate ready, then LED off
-i2cset -y -f 1 0x30 0x00 0x18 2>/dev/null || true
-i2cset -y -f 1 0x30 0x04 0x04 2>/dev/null || true
-sleep 1
-i2cset -y -f 1 0x30 0x04 0x00 2>/dev/null || true
+    exit 1
+' && {
+    # Soft green blink once to indicate ready, then LED off. Without Wi-Fi assistant.py flashes orange instead.
+    i2cset -y -f 1 0x30 0x00 0x18 2>/dev/null || true
+    i2cset -y -f 1 0x30 0x04 0x04 2>/dev/null || true
+    sleep 1
+    i2cset -y -f 1 0x30 0x04 0x00 2>/dev/null || true
+}
 
 echo "=== Lucia Custom Boot Done ==="

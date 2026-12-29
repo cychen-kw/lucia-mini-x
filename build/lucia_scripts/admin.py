@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Settings page at http://lucia-mini.local to see and adjust the speaker and choose the AI services. assistant.py runs it as a thread.
 
-The first password is default_password() from wifi_setup.py (the factory number). Plain HTTP: home network only.
+The first password is FIRST_PASSWORD on every speaker; each page asks for a new one until it is changed. Plain HTTP: home network only.
   --selftest
 """
 import copy, glob, hashlib, hmac, html, http.cookies, json, os, re, secrets, shutil, socket, sys, tempfile, threading, time, urllib.parse
 
 import ai, bluetooth, media
 import assistant as speaker
-from wifi_setup import DIR, NAME_FILE, Handler as Base, Server, default_password, host, log, page
+from wifi_setup import DIR, NAME_FILE, Handler as Base, Server, host, log, page
 
+FIRST_PASSWORD = "00000000"
 HASH_FILE = DIR + "admin_password"                               # removed by the factory reset, like ai.CONF
 SESSION_S = 3600
 DEFAULT_NAME = "Lucia mini X"                                     # as in boot.sh
@@ -26,7 +27,7 @@ def right(pw):
         with open(HASH_FILE) as f:
             salt, want = f.read().split()
     except FileNotFoundError:
-        return hmac.compare_digest(pw.encode(), default_password().encode())
+        return hmac.compare_digest(pw.encode(), FIRST_PASSWORD.encode())
     return hmac.compare_digest(digest(pw, salt), want)
 
 
@@ -216,11 +217,15 @@ def esc(text):
 def login_page(msg=""):
     return page("<h1>Lucia mini X 設定後台</h1>%s<form method=post action=/login><label for=p>密碼</label>"
                 "<input id=p name=pw type=password autocomplete=current-password required autofocus><button>登入</button></form>"
-                "<p class=soft>初始密碼是這台音箱的工廠編號，存在音箱的這個檔案：<br><code>/data/factory/serial.txt</code>。</p>" % msg, title="設定後台",
+                "<p class=soft>%s</p>" % (msg, "忘記密碼時，可以按住音箱的語音鍵和靜音鍵 10 秒，恢復原廠設定。" if os.path.exists(HASH_FILE)
+                                          else "第一次使用請輸入 %s，登入後請換成自己的密碼。" % FIRST_PASSWORD), title="設定後台",
                 refresh=HEAD.split("<style>")[0])
 
 
 def shell(view, body, msg=""):
+    if not os.path.exists(HASH_FILE):
+        msg += "<p class=tip>你還在使用初始密碼，同一個 Wi-Fi 的人都能進來修改設定。%s</p>" % (
+            "請換成自己的密碼。" if view == "/password" else "<a href=/password>變更密碼</a>")
     links = "".join("<a href=%s%s>%s%s</a>" % (p, " aria-current=page" if p == view else "", icon(p), t) for p, t in VIEWS.items())
     return page("<div class=shell><header class=side><p class=brand>Lucia mini X</p><nav aria-label=設定>%s</nav><div class=tools><div>"
                 "<label for=theme>外觀</label><select id=theme><option value=''>跟隨系統<option value=light>淺色<option value=dark>深色</select></div>"
@@ -327,8 +332,7 @@ def personal_page(msg=""):
 
 
 def password_page(msg=""):
-    return shell("/password", ("" if os.path.exists(HASH_FILE) else "<p class=tip>你還在使用初始密碼，建議換成自己的。</p>")
-                 + "<form method=post action=/password><div class='group fields'><div><label for=o>目前的密碼</label><input id=o name=old type=password autocomplete=current-password required></div>"
+    return shell("/password", "<form method=post action=/password><div class='group fields'><div><label for=o>目前的密碼</label><input id=o name=old type=password autocomplete=current-password required></div>"
                  "<div><label for=n>新密碼（至少 8 個字）</label><input id=n name=new type=password minlength=8 maxlength=100 autocomplete=new-password required></div></div>"
                  "<div class=actions><button>變更密碼</button></div></form><p class=soft>忘記密碼時，可以按住音箱的語音鍵和靜音鍵 10 秒，恢復原廠設定。</p>", msg)
 
@@ -487,6 +491,8 @@ class Handler(Base):
             new = q.get("new", "")
             if not 8 <= len(new) <= 100:
                 return self.reply(password_page(note("新密碼應為 8 到 100 個字。", True)))
+            if new == FIRST_PASSWORD:
+                return self.reply(password_page(note("這是初始密碼，請換一個。", True)))
             if not self.check(q.get("old", "")):
                 return self.reply(password_page(note("目前的密碼不對，沒有變更。", True)))
             set_password(new)
@@ -517,7 +523,7 @@ def start(address=("", 80)):
 
 
 def selftest():
-    global HASH_FILE, NAME_FILE, default_password, log, status
+    global HASH_FILE, NAME_FILE, log, status
     did = []
     status = lambda: {"wifi": "家<b>", "signal": "強", "ip": "10.0.0.9", "airplay": True, "playing": False, "volume": 50, "muted": False, "assistant": "可以使用", "bluetooth": True,
                       "cpu": 0, "temp": 52, "mem": (77 << 20, 487 << 20), "disk": (1 << 30, 4 << 30), "up": 90061}
@@ -529,7 +535,7 @@ def selftest():
         ai.CONF, ai.OLD_KEY_FILE = d + "/ai.json", d + "/ai.env"
         NAME_FILE = d + "/name"
         speaker.subprocess = type("Fake", (), {"DEVNULL": 0, "run": lambda *a, **k: did.append("restart")})
-        HASH_FILE, default_password = d + "/admin_password", lambda: "123456789"
+        HASH_FILE = d + "/admin_password"
         server = start(("127.0.0.1", 0))
         jar = {}
 
@@ -548,7 +554,7 @@ def selftest():
         for path in ("/ai", "/personal", "/forget", "/volume", "/mute", "/sample", "/media", "/pair"):           # not logged in
             assert ask(path, **form)[0] == 403 and not os.path.exists(ai.CONF)
         assert ask("/login", pw="wrong")[0] == 403 and "s" not in jar
-        assert ask("/login", pw="123456789")[0] == 303 and "初始密碼" in ask("/password")[1] and "還沒設定 AI" in ask("/")[1]
+        assert ask("/login", pw=FIRST_PASSWORD)[0] == 303 and all("初始密碼" in ask(p)[1] for p in PAGES) and "還沒設定 AI" in ask("/")[1]
         assert "請填入 Gemini 金鑰" in ask("/ai", mode="gemini")[1]
         out = ask("/ai", mode="openai", openai_key="sEcret-broken")[1]
         assert "<li class=no>" in out and "<li class=yes>" in out and "&lt;b&gt;" in out and "<b></span>" not in out and not os.path.exists(ai.CONF)
@@ -583,9 +589,11 @@ def selftest():
         assert did.count("restart") == 1                                                    # same name: AirPlay goes on
         assert ai.load()["place"] == "高雄市" and "幽默</textarea>" not in ask("/personal")[1] and "高雄市" in ai.system(ai.load(), True)
         ask("/password", old="wrong", new="new password")
-        assert right("123456789")
-        ask("/password", old="123456789", new="new password")
-        assert right("new password") and not right("123456789") and "new password" not in open(HASH_FILE).read()
+        assert right(FIRST_PASSWORD)
+        assert "請換一個" in ask("/password", old=FIRST_PASSWORD, new=FIRST_PASSWORD)[1] and not os.path.exists(HASH_FILE)
+        ask("/password", old=FIRST_PASSWORD, new="new password")
+        assert "初始密碼" not in ask("/")[1] and FIRST_PASSWORD not in ask("/", cookie=False)[1]
+        assert right("new password") and not right(FIRST_PASSWORD) and "new password" not in open(HASH_FILE).read()
         assert "id=ai" in ask("/ai")[1] and "id=ai" not in ask("/ai", cookie=False)[1]
         ask("/forget", x="1")
         assert "sEcret" not in open(ai.CONF).read()

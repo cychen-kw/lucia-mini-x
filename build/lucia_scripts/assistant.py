@@ -3,7 +3,7 @@
 
 Audio leaves the device only after the voice key is pressed, never while muted.
 """
-import array, fcntl, io, math, os, re, select, struct
+import array, fcntl, io, math, os, queue, re, select, socket, struct
 import subprocess, sys, threading, time, wave
 
 import ai, bluetooth, media
@@ -22,7 +22,9 @@ SPEECH_MARGIN_DB = 9                  # louder than background by this = speech
 QUIET_FLOOR_DB = -62                  # assumed background until 1.5 s were heard
 END_SILENCE_S, START_TIMEOUT_S, MAX_S = 1.0, 6, 15
 
-OFF, RED, GREEN, BLUE, ORANGE = 0x00, 0x01, 0x04, 0x10, 0x05
+OFF, RED, GREEN, BLUE, ORANGE, WHITE = 0x00, 0x01, 0x04, 0x10, 0x05, 0x15
+HOLD_BACK_S = 12                      # slow Wi-Fi: speak after this long even if gaps are likely
+OFFLINE_S = 10                        # without Wi-Fi this long = orange flashes
 HOLD_S = 5                            # voice key held this long = Wi-Fi setup
 RESET_S, CONFIRM_S = 10, 20           # voice + mute held this long = factory reset; time to confirm
 # Everything the owner put in. Programs and SSH access stay; the settings page is back to its first password.
@@ -87,16 +89,17 @@ def get_volume():
     return VOL_REG.get(int(out.rsplit("values=", 1)[1].split()[0]), 50)
 
 
-def tone(hz=880, ms=70):
+def tone(hz=880, ms=70, level=.25):
     """48 kHz, 32-bit, mono, faded at both ends so that it does not click."""
     n = 48 * ms
-    return struct.pack("<%di" % n, *(int(2**31 * .25 * math.sin(2 * math.pi * hz * i / 48000) * min(1, i / 480, (n - i) / 480)) for i in range(n)))
+    return struct.pack("<%di" % n, *(int(2**31 * level * math.sin(2 * math.pi * hz * i / 48000) * min(1, i / 480, (n - i) / 480)) for i in range(n)))
 
 
 TONE = bytes(4 * 4800) + tone()                       # let the amp wake up first
 
 
-TONES = {"pairing": TONE + tone(660, 120) + tone(990, 160), "connected": TONE[:19200] + tone(990, 120) + tone(1320, 200)}
+TONES = {"pairing": TONE + tone(660, 120) + tone(990, 160), "connected": TONE[:19200] + tone(990, 120) + tone(1320, 200),
+         "end": TONE[:19200] + tone(330, 60, .125) + bytes(4 * 2880) + tone(330, 60, .125)}     # low and soft: it plays at full volume
 
 
 def beep(data=TONE, last=[None]):
@@ -128,6 +131,33 @@ def set_volume(new, quiet=False):
         os.replace(VOL_FILE + ".tmp", VOL_FILE)
     except OSError as e:
         log("volume not saved:", e)
+
+
+def step_volume(up, light):
+    """One key press. At either end: a dull double tone (not heard at 0) and a white flash."""
+    now = get_volume()
+    if now != (100 if up else 0):
+        return set_volume(now + (10 if up else -10))
+    beep(TONES["end"])
+    if light:                                         # during an answer the light belongs to the session
+        led(WHITE)
+        time.sleep(.15)
+
+
+def wifi_up():
+    try:
+        with open("/sys/class/net/wlan0/carrier") as f, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            fcntl.ioctl(s, 0x8915, struct.pack("256s", b"wlan0"))          # SIOCGIFADDR: fails without an address
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def idle_light(is_muted, offline, t):
+    """Mute is steady red. No Wi-Fi: a short orange flash every 2 s, over either; steady orange means thinking."""
+    if offline and int(t * 2) % 4 == 0:
+        return ORANGE
+    return RED if is_muted else OFF
 
 
 class Endpointer:
@@ -172,6 +202,42 @@ def upsample(pcm, prev):
         out.append(v * 65536)
         prev = v
     return out.tobytes(), prev
+
+
+def steady(chunks, seconds):
+    """Passes speech (24 kHz s16) on without gaps. A thread fetches all of it at once; on slow Wi-Fi we hold it back until
+    the rest should arrive before it is needed. seconds: how long it will be, roughly."""
+    q = queue.Queue()
+
+    def fetch():
+        try:
+            for data in chunks:
+                q.put(data)
+            q.put(None)
+        except Exception as e:
+            q.put(e)
+    threading.Thread(target=fetch, daemon=True).start()
+    held, got, begin = [], 0, 0
+    while True:
+        data = q.get()
+        if isinstance(data, Exception):
+            raise data
+        if data is None:
+            break
+        if held is None:
+            yield data
+            continue
+        begin = begin or time.monotonic()
+        held.append(data)
+        got += len(data) / 48000
+        waited = time.monotonic() - begin
+        if got >= .3 and (seconds - got) * waited / got <= got or waited > HOLD_BACK_S:
+            if waited > 1:
+                log("slow network: held back %.1fs" % waited)
+            yield b"".join(held)
+            held = None
+    if held:
+        yield b"".join(held)
 
 
 class Session(threading.Thread):
@@ -286,7 +352,7 @@ class Session(threading.Thread):
 
     def speak(self, text, t0):
         p, prev, rest = None, 0, b""
-        for data in ai.say(self.cfg, text):
+        for data in steady(ai.say(self.cfg, text), len(text) * .25):
             if self.cancelled:
                 return
             if p is None:
@@ -377,6 +443,7 @@ def main():
     fmt = "llHHi"
     size, buttons = struct.calcsize(fmt), Buttons()
     session = setup = None
+    online, offline = time.monotonic(), False
     before = 0                                        # volume before the key that may become a long press
 
     def quiet():
@@ -398,6 +465,11 @@ def main():
         in_setup = setup and setup.poll() is None
         active = session and session.is_alive() and not session.cancelled
         blink = int(time.time() * 2) % 2
+        if wifi_up():
+            online = time.monotonic()
+        if offline != (time.monotonic() - online > OFFLINE_S):
+            offline = not offline
+            log("Wi-Fi lost" if offline else "Wi-Fi is back")
         if buttons.combo or buttons.confirm_until:
             led(RED if blink else OFF)
         elif in_setup:
@@ -405,22 +477,22 @@ def main():
         elif bluetooth.pairing() and not active:
             led(BLUE if blink else RED)
         elif not active:
-            led(RED if muted() else OFF)
+            led(idle_light(muted(), offline, time.monotonic()))
         actions = []
         for fd in select.select(fds, [], [], 0.5)[0]:
             for _, _, typ, code, value in struct.iter_unpack(fmt, os.read(fd, size * 64)):
                 if typ == 1 and value == 1:
-                    actions.append(buttons.press(code, time.time()))
+                    actions.append(buttons.press(code, time.monotonic()))
                 elif typ == 1 and value == 0:
                     buttons.release(code)
-        actions.append(buttons.tick(time.time()))
+        actions.append(buttons.tick(time.monotonic()))
         for act in filter(None, actions):
             in_setup = setup and setup.poll() is None
             active = session and session.is_alive() and not session.cancelled
             try:
                 if act in ("up", "down"):
                     before = get_volume()
-                    set_volume(get_volume() + (10 if act == "up" else -10))
+                    step_volume(act == "up", not active)
                 elif act == "pair":
                     set_volume(before, True)          # the press also counted as one step up
                     media.tell_volume(before)
@@ -515,6 +587,39 @@ def selftest():
     assert keys(*ask, (15, V), (16, -V)) == ["voice", "cancel", "reset_ask", "reset"]
     assert keys(*ask, (15, U), (16, -U)) == ["voice", "cancel", "reset_ask", "reset_cancel"]
     assert keys((1, V), (1, M), (40, -M), (40, -V)) == ["voice", "cancel", "reset_ask", "reset_cancel"]
+    global get_volume, set_volume, beep, led
+    kept, did, level = (get_volume, set_volume, beep, led), [], [90]
+    get_volume, set_volume, beep, led = lambda: level[0], lambda v: level.__setitem__(0, v), did.append, did.append
+    step_volume(True, True)
+    assert level == [100] and not did
+    step_volume(True, True), step_volume(True, False)
+    assert level == [100] and did == [TONES["end"], WHITE, TONES["end"]]
+    level[0] = 0
+    step_volume(False, True)
+    assert level == [0] and did[-1] == WHITE
+    get_volume, set_volume, beep, led = kept
+    assert [idle_light(False, True, t / 2) for t in range(5)] == [ORANGE, OFF, OFF, OFF, ORANGE]
+    assert idle_light(True, True, .5) == RED and idle_light(True, False, 0) == RED and idle_light(False, False, 0) == OFF
+    def arrive(n, wait):
+        for i in range(n):
+            time.sleep(wait)
+            yield bytes([i]) * 4800                       # 0.1 s of sound
+    t = time.monotonic()
+    out = steady(arrive(20, .001), 2)
+    assert len(next(out)) < 48000 and time.monotonic() - t < .5         # fast: speaks at once
+    t = time.monotonic()
+    out = steady(arrive(10, .2), 1)                       # half as fast as needed: about half of it first
+    first = next(out)
+    assert 4 <= len(first) / 4800 <= 9 and first + b"".join(out) == b"".join(arrive(10, 0)), len(first) / 4800
+
+    def broken():
+        yield bytes(4800)
+        raise RuntimeError("cut")
+    try:
+        list(steady(broken(), 1))
+        raise AssertionError("error lost")
+    except RuntimeError:
+        pass
     print("selftest ok")
 
 

@@ -6,11 +6,10 @@ ap0 and wlan0 work side by side, so the page stays up while the new network is b
 The old network is only replaced once the new one has an IP address.
   --make-voice  render the spoken prompts (needs internet and a Gemini key)     --selftest
 """
-import array, fcntl, hashlib, html, http.server, os, re, secrets, signal, socket, socketserver, subprocess, sys, threading, time, urllib.parse, wave
+import array, fcntl, hashlib, html, http.server, os, re, signal, socket, socketserver, subprocess, sys, threading, time, urllib.parse, wave
 
 DIR = "/data/lucia/"
-CONF, NEW_CONF, PASS_FILE = DIR + "wpa_supplicant.conf", DIR + "wpa_supplicant.new", DIR + "setup_password"
-SERIAL_FILE = "/data/factory/serial.txt"
+CONF, NEW_CONF = DIR + "wpa_supplicant.conf", DIR + "wpa_supplicant.new"
 HOST = "/proc/1/root"                          # Wi-Fi tools live in the stock system
 IP, NET = "10.77.0.1", "10.77.0."
 NAME_FILE = DIR + "name"                                  # the owner's name for AirPlay and Bluetooth; boot.sh reads it too
@@ -25,7 +24,7 @@ VOICE = {
     "reset_done": "好的，正在恢復原廠設定。",
     "reset_cancel": "已取消，設定沒有變更。",
 }
-state = {"ip": "", "busy": False, "ok": False, "msg": "", "nets": [], "seen": time.time()}
+state = {"ip": "", "busy": False, "ok": False, "msg": "", "nets": [], "seen": time.monotonic()}
 lock = threading.Lock()
 
 
@@ -61,14 +60,9 @@ def say(*names, wait=False):
         player.wait()
 
 
-def usable(serial):
-    """Digits only: anything else is not a factory number."""
-    return serial if re.fullmatch(r"[0-9]{8,20}", serial) else None
-
-
 def hotspot_name(mac=None):
     """Lucia-Setup- and six characters that tell two speakers apart. They come from the system serial (LCA + Wi-Fi MAC), which is
-    on the air anyway. Never from the factory number: six characters would be enough to work out the first password."""
+    on the air anyway."""
     try:
         if mac is None:
             with open("/sys/class/net/wlan0/address") as f:
@@ -77,22 +71,6 @@ def hotspot_name(mac=None):
         return "Lucia-Setup-" + hashlib.sha256(serial.encode()).hexdigest()[:6].upper()
     except OSError:
         return "Lucia-Setup"
-
-
-def default_password():
-    """First password of the settings page (admin.py): the factory number of this speaker, or a random one kept in PASS_FILE if that will not do."""
-    for path in (SERIAL_FILE, PASS_FILE):
-        try:
-            with open(path) as f:
-                pw = usable(f.read().strip())
-        except (OSError, UnicodeDecodeError):
-            continue
-        if pw:
-            return pw
-    pw = "%08d" % secrets.randbelow(10**8)
-    with open(os.open(PASS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(pw)
-    return pw
 
 
 def parse_scan(text):
@@ -130,8 +108,8 @@ def join(conf):
     time.sleep(1)
     host("ifconfig", "wlan0", "0.0.0.0", "up")
     host("wpa_supplicant", "-B", "-i", "wlan0", "-c", conf, "-D", "nl80211")
-    end, wrong = time.time() + 25, False
-    while time.time() < end:
+    end, wrong = time.monotonic() + 25, False
+    while time.monotonic() < end:
         cli = lambda what: host("wpa_cli", "-i", "wlan0", "-p", "/tmp/wpa_supplicant", what).stdout
         if "wpa_state=COMPLETED" in cli("status"):
             break
@@ -170,7 +148,7 @@ def try_network(ssid, pw):
         if os.path.exists(NEW_CONF):
             os.remove(NEW_CONF)
     log("connected" if state["ok"] else "not connected: " + err)
-    state.update(msg=err, busy=False, seen=time.time())
+    state.update(msg=err, busy=False, seen=time.monotonic())
     if err:
         say("fail")
 
@@ -243,7 +221,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Host", "").split(":")[0] != IP:
             log("probe from phone:", self.headers.get("Host", "")[:60])
             return self.go("/")                          # phones' "is there internet?" probes land here
-        state["seen"] = time.time()
+        state["seen"] = time.monotonic()
         if state["ok"]:
             return self.reply(page("<h1>設定完成</h1><p>Lucia mini X 已經連上網路。這個設定用的 Wi-Fi 會自動關閉，手機會回到原本的網路。</p>"
                                    "<p>要使用語音助理，請在手機回到家裡的網路後，用瀏覽器開 <b>http://%s</b> 或 <b>http://lucia-mini.local</b>，"
@@ -352,7 +330,7 @@ def main():
         say("connect", "page")
         while not state["ok"]:
             time.sleep(0.5)
-            if not state["busy"] and os.path.exists(CONF) and time.time() - state["seen"] > TIMEOUT_S:
+            if not state["busy"] and os.path.exists(CONF) and time.monotonic() - state["seen"] > TIMEOUT_S:
                 log("nobody finished the setup")
                 break
         if state["ok"]:
@@ -459,7 +437,6 @@ def selftest():
     got = split_take(take, ["x" * 10, "x" * 5, "x" * 10])
     assert all(abs(len(p) / 48000 - want) < 0.2 for p, want in zip(got, (2.1, 1.0, 2.0))), [len(p) / 48000 for p in got]
     assert split_take(take, ["x", "x" * 5, "x" * 10]) is None and split_take(tone(500), ["x", "y"]) is None
-    assert usable("123456789") and not usable("1234567") and not usable("LCA12345678") and not usable("")
     print("selftest ok")
 
 
