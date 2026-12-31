@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Settings page at http://lucia-mini.local to see and adjust the speaker and choose the AI services. assistant.py runs it as a thread.
+"""Settings page at http://lucia-mini.local to see and adjust the speaker and enter the key for the AI. assistant.py runs it as a thread.
 
 The first password is FIRST_PASSWORD on every speaker; each page asks for a new one until it is changed. Plain HTTP: home network only.
   --selftest
@@ -40,17 +40,10 @@ def set_password(pw):
 def from_form(q, old):
     """The submitted AI settings on top of the old ones. An empty key field keeps the key."""
     cfg = copy.deepcopy(old)
-
-    def key(name, was):
-        new = q.get(name, "").strip()
-        if new and not re.fullmatch(r"[\x21-\x7e]{1,300}", new):
-            raise ValueError("金鑰格式不對，請整串重新複製貼上。")
-        return new or was
-    if q.get("mode") not in ("gemini", "openai"):
-        raise ValueError("請選擇 AI 服務。")
-    cfg["mode"] = q["mode"]
-    for k in ("gemini_key", "openai_key"):
-        cfg[k] = key(k, cfg[k])
+    new = q.get("gemini_key", "").strip()
+    if new and not re.fullmatch(r"[\x21-\x7e]{1,300}", new):
+        raise ValueError("金鑰格式不對，請整串重新複製貼上。")
+    cfg.update(mode="gemini", gemini_key=new or cfg["gemini_key"])
     if ai.missing(cfg):
         raise ValueError(ai.missing(cfg))
     return cfg
@@ -168,10 +161,7 @@ input[type=range]::-moz-range-thumb{box-sizing:border-box;width:1.75rem;height:1
 .switch{appearance:none;flex:none;width:3.25rem;height:2rem;margin:0;border:1px solid var(--edge);border-radius:1rem;background:var(--bg);cursor:pointer;position:relative;transition:background-color .15s}
 .switch:before{content:"";position:absolute;inset:.25rem auto .25rem .25rem;width:1.375rem;border-radius:50%;background:var(--edge);transition:transform .15s,background-color .15s}
 .switch:checked{background:var(--fill);border-color:var(--fill)}.switch:checked:before{transform:translateX(1.25rem);background:#fff}
-.pick{display:flex;gap:.75rem;align-items:flex-start;cursor:pointer;font-weight:600}.pick:hover{background:var(--bg)}.pick:first-child{border-radius:.6rem .6rem 0 0}.pick:last-child{border-radius:0 0 .6rem .6rem}.pick:has(:checked){background:var(--tint)}
-.pick input{width:1.125rem;height:1.125rem;margin:.22rem 0 0;flex:none}.pick small{display:block;font-weight:400}
-#wform label{margin-top:1rem}#wform>label:first-child{margin-top:0}#wform .actions{margin:1.25rem 0 0}fieldset{border:0;padding:0;margin:0;min-width:0}legend{font-size:1.0625rem;font-weight:700;padding:0;margin:0 0 .625rem}legend+.soft{margin-top:0}#keys{margin-top:.75rem}.fields label{margin-top:0}.fields small{display:block;margin-top:.375rem}.group>[hidden]:first-child+*{border-top:0}
-@media(display-mode:standalone){.browser{display:none}}
+#wform label{margin-top:1rem}#wform>label:first-child{margin-top:0}#wform .actions{margin:1.25rem 0 0}.fields label{margin-top:0}.fields small{display:block;margin-top:.375rem}.group>[hidden]:first-child+*{border-top:0}
 .row small,.soft{text-wrap:pretty}.tip{background:var(--tint);padding:.75rem 1rem;border-radius:.5rem;margin:0 0 1.25rem}
 
 .actions{display:flex;flex-wrap:wrap;gap:.75rem;margin:1.5rem 0}.after{margin-top:2.5rem}
@@ -266,11 +256,8 @@ show(last);
 }</script>"""
 AI_JS = """<script>{
 const f=document.getElementById('ai');
-function show(){for(const x of['gemini','openai'])document.getElementById(x).hidden=f.elements.mode.value!=x}
-f.addEventListener('change',show);
 f.addEventListener('submit',()=>{const b=document.getElementById('go');b.disabled=true;b.textContent='測試中，最久約 90 秒…'});
 addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
-show();
 }</script>"""
 # The page as an app on the home screen. No service worker: browsers allow it with HTTPS only.
 APP = {"name": "Lucia mini X", "short_name": "Lucia", "lang": "zh-Hant", "id": "/listen", "start_url": "/listen", "scope": "/", "display": "standalone",
@@ -345,8 +332,7 @@ def speaker_page(msg=""):
         "<div class=actions><button id=wgo>連線</button><button id=wno type=button class=plain>取消</button></div></form></div>"
         "<h2>目前狀態</h2><dl class=group>%s</dl>"
         "<h2>測速</h2><p class=soft>測音箱自己的網路，每次約 10 秒，最多用掉約 50 MB。播放中會測得偏低。</p><div class=group>%s</div>"
-        "<h2>硬體</h2><dl class=group>%s</dl><div class=browser><h2>裝成 App</h2><p class=soft>iPhone：用 Safari 開這一頁，按「分享」再選「加入主畫面」。"
-        "Mac：Safari 選單「檔案」的「加入 Dock」。Android：Chrome 選單的「加到主畫面」，會用瀏覽器開啟。</p></div>") % (
+        "<h2>硬體</h2><dl class=group>%s</dl>") % (
             PLAYER.replace("MORE", ""), "讀不到" if vol is None else vol, vol or 0, vol or 0, " disabled" if vol is None else "", s["micnote"],
             " disabled" if muted is None else "" if muted else " checked", " checked" if s["again"] else "", " disabled" if missing else "",
             " checked" if s["bton"] else "", "" if bluetooth.run["ready"] else " disabled",
@@ -434,7 +420,7 @@ def speed(by):
 
 
 def key_input(name, label, key):
-    # enough to tell two keys apart: "AIzaSy" and "sk-proj-" are the same for everybody
+    # enough to tell two keys apart: "AIzaSy" is the same for everybody
     hint = "" if not key else "已填 %s…，留空沿用" % esc(key[:10]) if len(key) >= 30 else "已填，留空沿用"
     return ("<label for=%s>%s</label><input id=%s name=%s type=password maxlength=300 autocomplete=off placeholder='%s'>"
             % (name, label, name, name, hint))
@@ -443,20 +429,12 @@ def key_input(name, label, key):
 def ai_page(msg="", draft=None):
     saved = ai.load()
     cfg = draft or saved
-    modes = "".join("<label class=pick><input type=radio name=mode value=%s%s><span>%s<small>%s</small></span></label>" % (
-        k, " checked" if cfg["mode"] == k else "", t, d) for k, t, d in (
-            ("gemini", "Gemini", "一組金鑰就好，能查天氣和新聞"), ("openai", "OpenAI", "一組金鑰就好，不能查即時資訊")))
-    link = "<small>到 <a href=%s target=_blank rel=noreferrer>%s</a> 申請</small>"
-    keys = saved["gemini_key"] or saved["openai_key"]
     return shell("/ai", (
-        "<form method=post action=/ai id=ai><fieldset><legend>使用的服務</legend><div class=group>%s</div></fieldset>"
-        "<fieldset id=keys><legend>金鑰</legend><div class='group fields'><div id=gemini>%s%s</div><div id=openai>%s%s</div></div></fieldset>"
-        "<p class=soft>儲存前會實際試一次聽、想、說。錄音和文字會傳到你選的服務，費用由金鑰的帳號負擔。</p>"
-        "<div class=actions><button id=go>測試並儲存</button></div></form>") % (
-            modes, key_input("gemini_key", "Gemini 金鑰", cfg["gemini_key"]), link % ("https://aistudio.google.com/apikey", "Google AI Studio"),
-            key_input("openai_key", "OpenAI 金鑰", cfg["openai_key"]), link % ("https://platform.openai.com/api-keys", "OpenAI"))
-        + ("<h2 class=after>移除金鑰</h2><p class=soft>音箱會忘記所有金鑰，語音助理在重新設定前不能回答。</p><form method=post action=/forget "
-           "onsubmit=\"return confirm('要移除所有金鑰嗎？移除後要重新貼上才能使用。')\"><button class='plain danger'>移除所有金鑰</button></form>" if keys else "") + AI_JS, msg)
+        "<form method=post action=/ai id=ai><div class='group fields'><div>%s<small>到 <a href=https://aistudio.google.com/apikey target=_blank rel=noreferrer>Google AI Studio</a> 申請</small></div></div>"
+        "<p class=soft>儲存前會實際試一次聽、想、說。錄音和文字會傳到 Google 的 Gemini，費用由金鑰的帳號負擔。</p>"
+        "<div class=actions><button id=go>測試並儲存</button></div></form>") % key_input("gemini_key", "Gemini 金鑰", cfg["gemini_key"])
+        + ("<h2 class=after>移除金鑰</h2><p class=soft>音箱會忘記金鑰，語音助理在重新設定前不能回答。</p><form method=post action=/forget "
+           "onsubmit=\"return confirm('要移除金鑰嗎？移除後要重新貼上才能使用。')\"><button class='plain danger'>移除金鑰</button></form>" if saved["gemini_key"] else "") + AI_JS, msg)
 
 
 def networks():
@@ -714,10 +692,10 @@ class Handler(Base):
             cfg = ai.load()
             for part in (cfg[k] for k in ai.STEPS):
                 part["key"] = ""
-            ai.save({**cfg, "gemini_key": "", "openai_key": ""})
+            ai.save({**cfg, "gemini_key": ""})
             drafts.clear()
             log("admin: keys removed")
-            return self.reply(ai_page(note("所有金鑰都已移除。")))
+            return self.reply(ai_page(note("金鑰已移除。")))
         if self.path == "/password":
             new = q.get("new", "")
             if not 8 <= len(new) <= 100:
@@ -761,7 +739,7 @@ def selftest():
     speaker.set_volume, speaker.set_mute = lambda v: did.append(v), lambda on: did.append(on)
     log = lambda *a: None
     bluetooth.pair, bluetooth.rename = lambda: did.append("pair"), lambda: None
-    ai.check = lambda cfg: {k: (k != "think" or "broken" not in cfg["openai_key"], "<b>") for k in ai.STEPS}
+    ai.check = lambda cfg: {k: (k != "think" or "broken" not in cfg["gemini_key"], "<b>") for k in ai.STEPS}
     with tempfile.TemporaryDirectory() as d:
         ai.CONF, ai.OLD_KEY_FILE = d + "/ai.json", d + "/ai.env"
         NAME_FILE, bluetooth.OFF_FILE = d + "/name", d + "/bluetooth_off"
@@ -780,20 +758,21 @@ def selftest():
             if m:
                 jar["s"] = m[1]
             return int(out.split()[1]), out
-        form = {"mode": "openai", "openai_key": "sEcret-1"}
+        form = {"gemini_key": "sEcret-1"}
         assert not any("class=shell" in ask(p)[1] for p in PAGES) and ask("/status")[0] == 403
         for path in ("/ai", "/personal", "/forget", "/volume", "/mute", "/sample", "/media", "/pair", "/bluetooth", "/play", "/seek", "/speed", "/wifi", "/again"):           # not logged in
             assert ask(path, **form)[0] == 403 and not os.path.exists(ai.CONF)
         assert ask("/login", pw="wrong")[0] == 403 and "s" not in jar
         assert ask("/login", pw=FIRST_PASSWORD)[0] == 303 and all("初始密碼" in ask(p)[1] for p in PAGES) and "還沒設定 AI" in ask("/")[1]
         assert "請填入 Gemini 金鑰" in ask("/ai", mode="gemini")[1]
-        out = ask("/ai", mode="openai", openai_key="sEcret-broken")[1]
+        out = ask("/ai", gemini_key="sEcret-broken")[1]
         assert "<li class=no>" in out and "<li class=yes>" in out and "&lt;b&gt;" in out and "<b></span>" not in out and not os.path.exists(ai.CONF)
-        assert "沒有儲存" in ask("/ai", mode="openai", openai_key="")[1]                     # the key comes from the draft
+        assert "沒有儲存" in ask("/ai", gemini_key="")[1]                     # the key comes from the draft
         out = ask("/ai", **form)[1]
-        assert "已儲存" in out and "sEcret" not in out and ai.load()["openai_key"] == "sEcret-1"
-        assert "請選擇 AI 服務" in ask("/ai", mode="custom")[1]
-        ask("/ai", mode="openai", openai_key="sk-proj-'B" + "sEcret" * 5)
+        assert "已儲存" in out and "sEcret" not in out and ai.load()["gemini_key"] == "sEcret-1"
+        ai.save({**ai.load(), "mode": "openai", "openai_key": "x"})                          # from before 2027
+        assert ai.load()["mode"] == "gemini" and "openai_key" not in ai.load()
+        ask("/ai", gemini_key="sk-proj-'B" + "sEcret" * 5)
         assert "已填 sk-proj-&#x27;B…" in ask("/ai")[1] and "sEcret" not in ask("/ai")[1]
         assert not any("sEcret" in ask(p)[1] for p in PAGES)
         assert "家&lt;b&gt;，訊號強" in ask("/")[1] and "可以連線" in json.loads(ask("/status")[1].split("\r\n\r\n")[1])["airplay"]
@@ -819,7 +798,7 @@ def selftest():
         del did[-3:]
         body = lambda out: json.loads(out[1].split("\r\n\r\n")[1])
         assert ai.load()["again"] is False and body(ask("/again", on="1"))["again"] is True and ai.load()["again"] and ask("/again", on="x")[0] == 400
-        ask("/ai", mode="openai", openai_key="")
+        ask("/ai", gemini_key="")
         assert ai.load()["again"]                                                            # other settings leave it on
         ask("/again", on="0")
         ask("/pair", x="1")

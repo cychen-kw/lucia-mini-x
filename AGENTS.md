@@ -1,7 +1,7 @@
 # Lucia mini X: guide for AI agents
 
 This repo turns a discontinued Lucia Mini smart speaker (MediaTek MT8516) into an AirPlay speaker with a
-voice assistant (Gemini or OpenAI), without opening it. You are probably helping an owner do that to their own speaker.
+voice assistant (Gemini), without opening it. You are probably helping an owner do that to their own speaker.
 Answer in the owner's language. `README.md` (Traditional Chinese) is the user manual.
 
 Everything here was developed on **one** speaker. Treat every number as something to check, not to assume.
@@ -145,7 +145,7 @@ The owner sets their place on the settings page (default is Taipei).
 
 Run `/data/lucia/boot.sh` from adb. **Check:** chime plays; SSH works; AirPlay lists "Lucia mini X" and plays; the
 settings page opens at `http://lucia-mini.local`. The first password is `00000000`; ask the owner to change it at once, since anyone on their network can log in until then.
-The owner picks an AI service there and enters its key; then the voice key works. **This is a safe place to stop**: running
+The owner enters a Gemini key there; then the voice key works. **This is a safe place to stop**: running
 `boot.sh` by hand after each power-up avoids step 7 entirely. Tell the owner about that choice.
 
 ### 7. Start at boot (risky: edits `system_a`)
@@ -186,7 +186,7 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | File on the speaker | What |
 |---|---|
 | `boot.sh` | network, permissions, mounts, starts everything; log `/tmp/lucia-boot.log` |
-| `ai.py` | the steps hear, think, say on Gemini, OpenAI or any OpenAI-compatible server; settings in `ai.json` |
+| `ai.py` | the steps hear, think, say on Gemini or any OpenAI-compatible server; settings in `ai.json` |
 | `assistant.py` | keys, recording, playback, factory reset; starts the next two; log `/tmp/assistant.log` |
 | `media.py` | song, remote control and shared volume for AirPlay (metadata pipe of shairport-sync, DACP) and Bluetooth; decides who gets the speaker; a thread of `assistant.py` |
 | `online.py` | YouTube Music and podcasts: search, queue, playback (`yt-dlp`, `ffmpeg`, `aplay -D music`); used by `media.py` and the page `/listen` of `admin.py` |
@@ -202,16 +202,14 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
   (needs a Gemini key). All sentences are recorded in one request, because separate ones sound like different people.
 - Audio must leave the speaker only after the voice key is pressed, and never while muted. One exception, off by default and switched on by the owner (`again` in `ai.json`): after an answer it
   listens again, with the blue light on, at most `TURNS` times and never after an order to play. The AI ends it with `[[end]]` when nobody talks to it.
-- The settings page offers only Gemini and OpenAI, by the owner's choice. For a local AI or another OpenAI-compatible server, edit
-  `ai.json`: `"mode": "custom"`, and in each of `hear`, `think`, `say` either `"by": "gemini"`/`"openai"` or `"by": "custom"` with
+- The settings page offers only Gemini, by the owner's choice (OpenAI was removed on 2026-12-31). For a local AI or another OpenAI-compatible server, edit
+  `ai.json`: `"mode": "custom"`, and in each of `hear`, `think`, `say` either `"by": "gemini"` or `"by": "custom"` with
   `url` (ending in `/v1`, a LAN IP, not localhost), `model`, `key`. `say` must return 16-bit WAV. Saving AI settings on the page ends this mode.
 - Voice orders are plain text: `ai.PLAY` asks the model to answer `[[song ...]]`, `[[podcast show|episode]]`, `[[pause]]` and so on; `media.voice()`
   carries them out and returns the sentence to say. Playback starts in `media.resume()`, after that sentence.
 - `online.py --try WORDS` searches without playing. YouTube refuses about a third of its direct addresses (403, seen 2026-12), so HLS comes first in `FORMAT`.
   yt-dlp warns that it has no JavaScript runtime; it worked without. quickjs did not finish within 40 s in an emulated armv7.
 - `fake_server()` in `ai.py` is a stand-in for such a server; extend it when you change requests.
-- OpenAI shuts down every `/v1/audio/speech` model on 2027-01-06, so the OpenAI preset speaks through `gpt-audio-1.5`
-  on `/v1/chat/completions`. Check model names against OpenAI's docs before blaming the code.
 - A saved key must only ever go to the server it was entered for (`NoRedirect`).
 - `btservice` crashes if its client gets commands before it prints `running.`, or when the client is replaced: restart both, as `session()` does.
 - The stock `libbluetooth.default.so` does not tell phones that their volume can be sent. `bluetooth.py` writes a patched copy to `/run/lucia-bt`
@@ -243,11 +241,11 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 
 ## Not verified
 
-The OpenAI preset and custom servers against real services (only a fake server, and "think" on Gemini's
+Custom servers against real services (only a fake server, and "think" on Gemini's
 OpenAI-compatible endpoint); any second unit or other firmware; `rootfs_guard.sh restore` on a live speaker; the hotspot firewall and the
 password-free hotspot with a real phone; this install from start to finish in this order.
 `online.py` was tried on the speaker with real songs and podcasts (2026-12-31), and Gemini kept to the `[[...]]` orders for ten typed requests; a spoken podcast request worked too. Open: changing songs with the keys while something plays, listening again after an answer (`again`) with a real voice,
-handing over to and from AirPlay and Bluetooth, OpenAI's use of the orders, and joining another Wi-Fi from the settings page (going back after a failure was tried).
+handing over to and from AirPlay and Bluetooth, and joining another Wi-Fi from the settings page (going back after a failure was tried).
 Volume in steps of 5 (2026-12-31): keys and mixer values were checked on the speaker. Not tried: phones (`ECHO_S` in `media.py`), and a reboot with a saved value that ends in 5.
 Bluetooth was tried with one Android phone only (sound and volume in both directions). Not tried: iPhone, pairing with the 5 s press,
 pause and resume around the voice key, the change between AirPlay and Bluetooth, previous/next on the settings page, a reboot with this `boot.sh`.

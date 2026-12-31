@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The three AI steps of the assistant: hear (speech to text), think (answer), say (text to speech).
 
-Each step runs on Gemini, OpenAI, or any server with the OpenAI-compatible API (Ollama, LM Studio, LocalAI, ...).
-Settings are in CONF, written by admin.py, which offers Gemini and OpenAI; other servers: set mode "custom" there by hand. Standard library only.   --selftest
+Each step runs on Gemini, or any server with the OpenAI-compatible API (Ollama, LM Studio, LocalAI, ...).
+Settings are in CONF, written by admin.py, which offers only Gemini; other servers: set mode "custom" there by hand. Standard library only.   --selftest
 """
 import array, base64, datetime, json, os, re, secrets, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, wave
 
@@ -13,10 +13,6 @@ GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_CHAT, GEMINI_TTS = "gemini-3.5-flash-lite", "gemini-3.8-flash-lite-tts"
 GEMINI_VOICE = "Kore"
 STYLE = "warm, gentle and relaxed, like chatting with a friend"   # then redo the prompts: wifi_setup.py --make-voice
-OPENAI = "https://api.openai.com/v1"
-# gpt-audio-1.5 reads the answer aloud: OpenAI shuts down every /audio/speech model on 2027-01-06
-OPENAI_MODELS = {"hear": "gpt-transcribe", "think": "gpt-6-luna", "say": "gpt-audio-1.5"}
-OPENAI_VOICE = "alloy"
 UNCLEAR = "我沒聽清楚，請再說一次。"
 PROMPT = ("你是智慧音箱 Lucia mini X 的語音助理，名字叫 Lucia。用台灣繁體中文口語回答，簡短自然，通常一到三句。"
           "回答會被直接唸出來，不要用 Markdown、條列、表情符號或網址。%s你不能控制其他裝置，遇到時請直說。"
@@ -37,7 +33,7 @@ NO_SEARCH = "你不能上網，天氣、新聞、股價等即時資訊請直接�
 
 def defaults():
     step = {"by": "gemini", "url": "", "model": "", "key": ""}
-    return {"mode": "gemini", "gemini_key": "", "openai_key": "", "place": "台北市", "persona": "", "again": False,
+    return {"mode": "gemini", "gemini_key": "", "place": "台北市", "persona": "", "again": False,
             "hear": dict(step), "think": dict(step), "say": dict(step, voice="")}
 
 
@@ -58,6 +54,9 @@ def load():
             cfg[k].update(v)
         else:
             cfg[k] = v
+    cfg.pop("openai_key", None)                              # OpenAI was a choice until 2026-12-31
+    if cfg["mode"] == "openai":
+        cfg["mode"] = "gemini"
     return cfg
 
 
@@ -81,8 +80,6 @@ def step(cfg, name):
     by = cfg[name]["by"] if cfg["mode"] == "custom" else cfg["mode"]
     if by == "gemini":
         return {"by": by, "key": cfg["gemini_key"]}
-    if by == "openai":
-        return {"by": by, "url": OPENAI, "key": cfg["openai_key"], "model": OPENAI_MODELS[name], "voice": OPENAI_VOICE}
     return cfg[name]
 
 
@@ -90,11 +87,11 @@ def missing(cfg):
     """'' or what still has to be filled in."""
     for name, label in zip(STEPS, ("聽", "想", "說")):
         s = step(cfg, name)
-        if s["by"] == "custom":
+        if s["by"] != "gemini":
             if not s["url"] or not s["model"]:
                 return "「%s」還沒填網址或模型。" % label
         elif not s["key"]:
-            return "請填入 %s 金鑰。" % {"gemini": "Gemini", "openai": "OpenAI"}[s["by"]]
+            return "請填入 Gemini 金鑰。"
     return ""
 
 
@@ -119,7 +116,7 @@ def compatible(s, path, body=None, kind="application/json", timeout=None):
         head["Content-Type"] = kind
         body = body if isinstance(body, bytes) else json.dumps(body).encode()
     # a home computer may first have to load the model
-    return opener.open(urllib.request.Request(s["url"] + path, body, head), timeout=timeout or (90 if s["by"] == "custom" else 30))
+    return opener.open(urllib.request.Request(s["url"] + path, body, head), timeout=timeout or 90)
 
 
 def explain(e):
@@ -194,8 +191,6 @@ def think(cfg, history, user):
     else:
         turns = [t for u, a in history if isinstance(u, str) for t in ({"role": "user", "content": u}, {"role": "assistant", "content": a})]
         body = {"model": s["model"], "messages": [{"role": "system", "content": system(cfg, False)}] + turns + [{"role": "user", "content": user}]}
-        if s["by"] == "openai":
-            body["reasoning_effort"] = "none"                # quicker; other servers may not know the field
         with compatible(s, "/chat/completions", body) as r:
             text = json.loads(r.read(4 << 20))["choices"][0]["message"]["content"] or ""
         text = re.sub(r"(?s)^.*</think>", "", text).strip()  # some local models think aloud
@@ -239,18 +234,6 @@ def gemini_say(key, text, model=GEMINI_TTS):
                         yield audio_only(raw)
                         if b"jumdc2pa" in raw:
                             return
-
-
-def openai_say(s, text):
-    with compatible(s, "/chat/completions", {
-            "model": s["model"], "modalities": ["text", "audio"], "audio": {"voice": s["voice"], "format": "pcm16"}, "stream": True,
-            "messages": [{"role": "system", "content": "你是朗讀工具。用溫柔親切的台灣國語，把使用者給的文字一字不差唸出來。"
-                                                       "不要回答、不要增加或省略任何字。"}, {"role": "user", "content": text}]}) as r:
-        for event in sse(r):
-            for c in event.get("choices", []):
-                data = (c.get("delta", {}).get("audio") or {}).get("data")
-                if data:
-                    yield base64.b64decode(data)
 
 
 def read_wav(r):
@@ -305,8 +288,6 @@ def say(cfg, text):
     s = step(cfg, "say")
     if s["by"] == "gemini":
         return gemini_say(s["key"], text)
-    if s["by"] == "openai":
-        return openai_say(s, text)
 
     def custom():
         body = {"model": s["model"], "input": text, "response_format": "wav"}
