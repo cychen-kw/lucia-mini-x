@@ -3,12 +3,13 @@
 
 btservice (stock system) does the radio and plays to the ALSA name "main"; btmw-rpc-test, its command line client, takes our
 commands and prints what happens. The speaker can only be found while pairing. Phones that connect then are remembered in
-KNOWN_FILE; any other is thrown out. Calls (HFP) are off. Standard library only; a thread of assistant.py.   --selftest
+KNOWN_FILE; any other is thrown out. OFF_FILE keeps the whole service stopped. Calls (HFP) are off. Standard library only; a thread of assistant.py.   --selftest
 """
 import os, pty, re, select, subprocess, sys, threading, time, tty
 
 DIR, HOST = "/data/lucia/", "/proc/1/root"
 KNOWN_FILE = DIR + "bluetooth"
+OFF_FILE = DIR + "bluetooth_off"
 UNIT = "76xx_root_btservice.service"
 PAIR_S = 180
 TRACE = "/tmp/bluetooth.log"
@@ -38,7 +39,7 @@ ADDR = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
 CONTROL = {"prev": "bwd", "next": "fwd", "play": "play", "pause": "pause"}
 EMPTY = {"title": "", "artist": "", "album": "", "length": 0, "playing": False, "addr": "", "fresh": True}
 state = dict(EMPTY)
-run = {"fd": None, "ready": False, "until": 0, "event": ""}
+run = {"fd": None, "ready": False, "until": 0, "event": "", "pair": False}     # pair: as soon as it is ready
 hooks = {}                            # started(), volume(percent), level(), name(), tones(kind)
 write_lock = threading.Lock()
 
@@ -89,12 +90,33 @@ def forget():
         os.remove(KNOWN_FILE)
 
 
+def enabled():
+    return not os.path.exists(OFF_FILE)
+
+
+def switch(on):
+    """Stays that way after a restart. loop() and session() notice it within a second."""
+    if on == enabled():
+        return
+    log("switched", "on" if on else "off")
+    if on:
+        os.remove(OFF_FILE)
+    else:
+        run["pair"] = False
+        open(OFF_FILE, "w").close()
+    os.sync()
+
+
 def pairing():
     """Seconds left."""
     return max(0, int(run["until"] - time.monotonic()))
 
 
 def pair(on=True):
+    if on and not enabled():                      # the long press works while it is off, only some 15 s later
+        switch(True)
+        run["pair"] = True
+        return
     if on and not run["ready"]:
         raise RuntimeError("Bluetooth is not ready")
     if on or run["until"]:
@@ -228,6 +250,9 @@ def set_up():
     rename()
     send("AVRCP_TG update_volume %d" % hooks["level"]())
     log("ready")
+    if run["pair"]:
+        run["pair"] = False
+        pair()
 
 
 def patched(lib):
@@ -270,7 +295,7 @@ def session():
         for line in lines(master):
             if run["ready"]:
                 if line is None:
-                    if p.poll() is not None or not os.path.exists("/proc/" + service[0]):
+                    if not enabled() or p.poll() is not None or not os.path.exists("/proc/" + service[0]):
                         return
                 elif "RPC Failure" in line:
                     log(line)
@@ -298,12 +323,17 @@ def session():
 
 def loop():
     while True:
+        if not enabled():
+            subprocess.run(["chroot", HOST, "systemctl", "stop", UNIT], stderr=subprocess.DEVNULL)      # it starts by itself at boot
+            while not enabled():
+                time.sleep(1)
         try:
             session()
         except Exception as e:
             log(type(e).__name__, e)
-        log("service ended, starting it again")
-        time.sleep(5)
+        if enabled():
+            log("service ended, starting it again")
+            time.sleep(5)
 
 
 def start(**callbacks):
@@ -312,7 +342,7 @@ def start(**callbacks):
 
 
 def selftest():
-    global send, KNOWN_FILE
+    global send, KNOWN_FILE, OFF_FILE
     import tempfile
     sent, did = [], []
     old, new = (b"-".join(p[i] for p in PATCH) for i in (0, 1))
@@ -321,7 +351,7 @@ def selftest():
     hooks.update(started=lambda: did.append("start"), volume=did.append, level=lambda: 40, name=lambda: 'A "b"  c', tones=did.append)
     a, b = "aa:bb:cc:00:11:22", "aa:bb:cc:00:11:33"
     with tempfile.TemporaryDirectory() as d:
-        KNOWN_FILE = d + "/bluetooth"
+        KNOWN_FILE, OFF_FILE = d + "/bluetooth", d + "/bluetooth_off"
         handle("<D> addr=%s, event=0, BT_A2DP_EVENT_CONNECTED " % b)
         assert not state["addr"] and sent == ["A2DP_SINK disconnect " + b, "GAP unpair " + b]       # a stranger
         try:
@@ -347,6 +377,11 @@ def selftest():
         assert not pairing()
         handle("<D> addr=%s, event=1, BT_A2DP_EVENT_DISCONNECTED " % a)
         assert not state["addr"] and not state["title"] and sent[-1] == "AVRCP_TG update_volume 40"
+        switch(False), switch(False)
+        assert not enabled()
+        pair()
+        assert enabled() and run["pair"] and not pairing()                    # on first, pairing when it is ready
+        pair(), pair(False)
         forget()
         assert not known() and "GAP unpair " + a in sent
     print("selftest ok")

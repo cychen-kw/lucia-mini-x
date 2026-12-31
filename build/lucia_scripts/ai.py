@@ -21,6 +21,14 @@ UNCLEAR = "我沒聽清楚，請再說一次。"
 PROMPT = ("你是智慧音箱 Lucia mini X 的語音助理，名字叫 Lucia。用台灣繁體中文口語回答，簡短自然，通常一到三句。"
           "回答會被直接唸出來，不要用 Markdown、條列、表情符號或網址。%s你不能控制其他裝置，遇到時請直說。"
           "如果錄音聽不清楚或沒有人說話，就說沒聽清楚，請對方再說一次。使用者沒說地點時，預設在%s。%s現在時間：%s")
+# media.voice() carries these out. Plain text, so that it works with every service
+PLAY = ("使用者想聽音樂、podcast，或要控制播放時，只輸出下面其中一行指令，不要加任何其他文字："
+        "[[song 歌手 歌名]]、[[podcast 節目名稱]]（最新一集）、[[podcast 節目名稱|單集關鍵字或集數]]、[[pause]]、[[resume]]、[[next]]、[[prev]]。"
+        "集數用阿拉伯數字。只說想聽某種音樂時，自己選一首合適的歌。只是問歌曲或節目的問題時，照常回答，不要輸出指令。")
+# From the second turn on, when nobody pressed the key for it
+END = "[[end]]"
+FOLLOW = ("這段錄音是你回答完後自動錄的，不一定是在跟你說話。如果使用者表示不用了、謝謝或再見，或者只是旁人聊天、電視聲、雜音，"
+          "就只輸出 " + END + "，不要加任何其他文字，也不要說沒聽清楚。")
 SEARCH = "天氣、新聞等即時資訊請用 Google 搜尋查證後再回答。"
 NO_SEARCH = "你不能上網，天氣、新聞、股價等即時資訊請直接說查不到，不要猜。"
 
@@ -29,7 +37,7 @@ NO_SEARCH = "你不能上網，天氣、新聞、股價等即時資訊請直接�
 
 def defaults():
     step = {"by": "gemini", "url": "", "model": "", "key": ""}
-    return {"mode": "gemini", "gemini_key": "", "openai_key": "", "place": "台北市", "persona": "",
+    return {"mode": "gemini", "gemini_key": "", "openai_key": "", "place": "台北市", "persona": "", "again": False,
             "hear": dict(step), "think": dict(step), "say": dict(step, voice="")}
 
 
@@ -169,7 +177,7 @@ def system(cfg, search):
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
     persona = "使用者希望你的個性：" + cfg["persona"] + "。" if cfg["persona"] else ""
     return PROMPT % (SEARCH if search else NO_SEARCH, cfg["place"], persona,
-                     now.strftime("%Y-%m-%d %H:%M 星期") + "一二三四五六日"[now.weekday()])
+                     now.strftime("%Y-%m-%d %H:%M 星期") + "一二三四五六日"[now.weekday()]) + "\n" + PLAY + (FOLLOW if cfg.get("follow") else "")
 
 
 def think(cfg, history, user):

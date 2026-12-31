@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""AirPlay and Bluetooth: the song, remote control of the sender, one volume for sender and speaker, and who gets the speaker.
+"""AirPlay, Bluetooth and online.py: the song, remote control of the sender, one volume for sender and speaker, who gets the speaker,
+and what the voice asked to play.
 
-The music channel takes one program at a time. Whoever started last gets it; the other is paused.
+The music channel takes one program at a time. Whoever started last gets it; the others are paused.
 
 For AirPlay, shairport-sync writes to PIPE. The sender's own remote control (DACP, plain HTTP in the home network) takes the commands.
 Standard library only; assistant.py runs it as a thread.   --selftest
 """
 import base64, http.client, os, re, subprocess, sys, threading, time
 
-import bluetooth
+import bluetooth, online
 
 PIPE = "/tmp/shairport-sync-metadata"
 FIRST_MAX = 60                        # a sender that just connected may not make the speaker louder than this (or than it was)
@@ -17,9 +18,10 @@ ITEM = re.compile(rb'<item><type>([0-9a-f]{8})</type><code>([0-9a-f]{8})</code><
 EMPTY = {"title": "", "artist": "", "album": "", "length": 0, "playing": False, "art": b"", "art_id": 0,
          "ip": "", "port": 0, "token": "", "active": False, "fresh": True}
 state = dict(EMPTY)
-owner = {"now": "", "held": False}        # "airplay" or "bluetooth"; held: we paused the phone for a question
+owner = {"now": "", "held": "", "released": False}        # "airplay", "bluetooth" or "online"; held: who goes on after a question; released: Bluetooth has to take() again
 speaker = {}                          # get(), set(percent), busy()
 TEXT = {"minm": "title", "asar": "artist", "asal": "album", "clip": "ip", "acre": "token"}
+ORDER = re.compile(r"\[\[\s*(song|podcast|pause|resume|next|prev)\b\s*([^\[\]|]*?)\s*(?:\|\s*([^\[\]]*?)\s*)?\]\]")       # see ai.PLAY
 COMMANDS = {"prev": "previtem", "toggle": "playpause", "next": "nextitem"}
 
 
@@ -47,27 +49,39 @@ def wish(new, st):
 
 
 def started(who):
-    """who has begun to play: the other one makes room."""
+    """who has begun to play: the others make room."""
     if owner["now"] == who:
         return
     other, owner["now"] = owner["now"], who
-    if who == "airplay":
-        if bluetooth.state["addr"]:
-            log("AirPlay takes over")
-            bluetooth.release()
-    elif other == "airplay" and (state["active"] or speaker["busy"]()):
-        log("Bluetooth takes over")
+    log(who, "takes over")
+    if who != "online":
+        online.pause()
+    if who != "bluetooth" and bluetooth.state["addr"]:
+        bluetooth.release()
+        owner["released"] = True
+    if who != "airplay" and (state["active"] or other == "airplay" and speaker["busy"]()):
         try:
             remote("pause")
-            end = time.time() + 2
-            while speaker["busy"]() and time.time() < end:
-                time.sleep(.1)
         except Exception as e:
             log("AirPlay not paused:", type(e).__name__, e)
-        if speaker["busy"]():
-            subprocess.run(["killall", "shairport-sync"])     # boot.sh starts it again
-            time.sleep(.5)
-        bluetooth.take()
+    if who == "bluetooth":
+        if other == "airplay":
+            free()
+        if other or owner["released"]:
+            owner["released"] = False
+            bluetooth.take()
+    elif who == "online":
+        free()
+
+
+def free():
+    """Waits until the speaker is free; AirPlay may need force."""
+    end = time.time() + 2
+    while speaker["busy"]() and time.time() < end:
+        time.sleep(.1)
+    if speaker["busy"]():
+        subprocess.run(["killall", "shairport-sync"])         # boot.sh starts it again
+        time.sleep(.5)
 
 
 def handle(code, data):
@@ -127,6 +141,8 @@ def listen():
 def now():
     """For the settings page; None when nothing is connected."""
     bt = bluetooth.state
+    if online.state["active"] and (owner["now"] == "online" or not state["active"] and not bt["playing"]):
+        return online.now()
     if bt["addr"] and (owner["now"] == "bluetooth" or not state["active"] and (bt["playing"] or bt["title"])):
         return {"source": "藍牙", "controls": True, "art": 0, **{k: bt[k] for k in ("title", "artist", "album", "length", "playing")}}
     if not state["active"]:
@@ -149,7 +165,13 @@ def remote(path):
 
 
 def command(do):
-    if (now() or {}).get("source") == "藍牙":
+    source = (now() or {}).get("source")
+    if source in ("YouTube Music", "Podcast"):
+        if do == "toggle":
+            online.pause() or online.resume()
+        else:
+            online.skip(1 if do == "next" else -1)
+    elif source == "藍牙":
         bluetooth.control(do)
     else:
         remote(COMMANDS[do])
@@ -157,16 +179,55 @@ def command(do):
 
 def pause():
     """While the assistant listens and talks. AirPlay is only made silent: not every sender can be started again from here."""
-    if bluetooth.state["playing"] and not owner["held"]:
-        owner["held"] = True
+    if online.pause():
+        owner["held"] = "online"
+    elif bluetooth.state["playing"] and not owner["held"]:
+        owner["held"] = "bluetooth"
         bluetooth.control("pause")
 
 
 def resume():
-    if owner["held"]:
-        owner["held"] = False
-        if bluetooth.state["addr"]:
-            bluetooth.control("play")
+    held, owner["held"] = owner["held"], ""
+    if held == "online":
+        online.resume()
+    elif held and bluetooth.state["addr"]:
+        bluetooth.control("play")
+
+
+def voice(text):
+    """The answer of the AI. If it is an order (see ai.PLAY), carries it out and returns what to say instead.
+    The sound itself starts in resume(), after that sentence."""
+    m = ORDER.search(text)
+    if not m:
+        return text
+    do, what, which = m.groups()
+    log("voice:", do)
+    try:
+        if do in ("song", "podcast"):
+            if not what:
+                return "想聽什麼呢？請再說一次。"
+            said = online.ask_song(what) if do == "song" else online.ask_podcast(what, which or "")
+            if not said:
+                return "找不到%s，換個說法試試看。" % what
+            owner["held"] = "online"
+            return said
+        n = now()
+        if not n:
+            return "現在沒有播放的內容。"
+        if n["source"] == "AirPlay":
+            remote({**COMMANDS, "pause": "pause", "resume": "play"}[do])
+        elif n["source"] == "藍牙":
+            if do in ("next", "prev"):
+                bluetooth.control(do)
+            owner["held"] = "" if do == "pause" else "bluetooth"
+        else:
+            if do in ("next", "prev"):
+                online.skip(1 if do == "next" else -1, False)
+            owner["held"] = "" if do == "pause" else "online"
+        return {"pause": "好，已暫停。", "resume": "好，繼續播放。", "next": "好，下一首。", "prev": "好，上一首。"}[do]
+    except Exception as e:
+        log("voice:", type(e).__name__, e)
+        return "沒有成功，請稍後再試一次。"
 
 
 def tell_volume(new):
@@ -183,6 +244,7 @@ def tell_volume(new):
 
 def start(name, tones, **functions):
     speaker.update(functions)
+    online.start(started=lambda: started("online"), failed=lambda: tones("end"))
     threading.Thread(target=listen, daemon=True).start()
     bluetooth.start(started=lambda: threading.Thread(target=started, args=("bluetooth",), daemon=True).start(),
                     volume=lambda v: wish(0 if v <= 0 else min(100, max(10, round(v / 10) * 10)), bluetooth.state), level=speaker["get"], name=name, tones=tones)
@@ -231,9 +293,32 @@ def selftest():
     assert sent[2:] == ["AVRCP_CT pause aa", "AVRCP_CT play aa", "AVRCP_CT fwd aa"], sent
     feed(item("prsm"))
     assert sent[5:] == ["AVRCP_CT pause aa", "A2DP_SINK stop_play"] and now()["source"] == "AirPlay"
+    assert voice("今天是晴天") == "今天是晴天" and voice("[[pause]]") == "好，已暫停。" and seen[-1][0] == "/ctrl-int/1/pause"
+    songs = [{"kind": "song", "id": "x", "title": t, "artist": "", "length": 9, "cover": ""} for t in "ABC"]
+    online.work = lambda turn: started("online")              # no sound
+    online.prepare = lambda item: None
+    online.ask_song = lambda words: online.load(songs, 0, False) or words
+    del sent[:]
+    assert voice("好的 [[song 周杰倫 晴天]]") == "周杰倫 晴天" and now()["source"] == "AirPlay"
+    resume()
+    time.sleep(.2)
+    assert owner["now"] == "online" and now()["title"] == "A" and now()["playing"] and sent == ["AVRCP_CT pause aa", "A2DP_SINK stop_play"], sent
+    pause(), voice("[[next]]"), resume()
+    assert now()["title"] == "B" and now()["playing"]
+    pause(), voice("[[pause]]"), resume()
+    assert not now()["playing"]
+    command("toggle")
+    assert now()["playing"]
     feed(item("pend"))
+    started("bluetooth")
+    assert sent[2:] == ["A2DP_SINK stop_play", "A2DP_SINK start_play"] and not online.state["playing"], sent
     bluetooth.state.update(bluetooth.EMPTY)
-    assert now() is None and state["fresh"]
+    assert now()["title"] == "B"                              # still there to go on
+    online.ask_podcast = lambda *a: did.append(a) or ""
+    did = []
+    assert "找不到" in voice("[[podcast 股癌|第 500 集]]") and did == [("股癌", "第 500 集")]
+    online.stop()
+    assert now() is None and state["fresh"] and "沒有播放" in voice("[[next]]")
     print("selftest ok")
 
 

@@ -79,7 +79,7 @@ printf 'class Operations: pass\nclass LoggingMixIn: pass\nFUSE = None\n' > tools
 On Python 3.9 also add `from __future__ import annotations` as the first line of
 `tools/mtkclient/mtkclient/Library/Exploit/heapbait.py`.
 
-**Check:** `python3 tools/make_simg.py --selftest`, and `--selftest` on each of `assistant.py`, `ai.py`, `media.py`, `bluetooth.py`,
+**Check:** `python3 tools/make_simg.py --selftest`, and `--selftest` on each of `assistant.py`, `ai.py`, `media.py`, `online.py`, `bluetooth.py`,
 `wifi_setup.py`, `admin.py` in `build/lucia_scripts/`, all print `selftest ok`.
 
 ### 2. Back up (BROM, read-only)
@@ -129,7 +129,7 @@ the owner's files are in `/data`. Now also back up what BROM could not, e.g. all
 2. Have the owner create `/data/lucia/wpa_supplicant.conf` (mode 600) for their 2.4 GHz network, with
    `ctrl_interface=/tmp/wpa_supplicant`. Connect as `boot.sh` does (`wpa_supplicant`, then `udhcpc`).
 3. Bind-mount `/proc /sys /dev /dev/pts /data` into it and write `etc/resolv.conf` as `boot.sh` does, then in the chroot:
-   `apk add shairport-sync avahi dbus openssh alsa-utils python3 curl` and `ssh-keygen -A`.
+   `apk add shairport-sync avahi dbus openssh alsa-utils python3 curl ffmpeg py3-pip`, `pip install --break-system-packages yt-dlp` and `ssh-keygen -A`.
 4. `shairport-sync.conf` and `asound.conf` go to Alpine's `/etc/`. In `/etc/avahi/avahi-daemon.conf` under `[server]` set
    `host-name=lucia-mini`, `use-ipv6=no`, `allow-interfaces=wlan0`.
 5. The owner's public key goes to `/root/.ssh/authorized_keys`; set `PermitRootLogin prohibit-password` and
@@ -137,7 +137,7 @@ the owner's files are in `/data`. Now also back up what BROM could not, e.g. all
 
 ### 5. Programs
 
-Copy `boot.sh`, `assistant.py`, `ai.py`, `media.py`, `bluetooth.py`, `wifi_setup.py`, `admin.py`, `boot.wav`, `voice/` to `/data/lucia/`; scripts mode 755.
+Copy `boot.sh`, `assistant.py`, `ai.py`, `media.py`, `online.py`, `bluetooth.py`, `wifi_setup.py`, `admin.py`, `app.png`, `boot.wav`, `voice/` to `/data/lucia/`; scripts mode 755.
 The owner sets their place on the settings page (default is Taipei).
 
 ### 6. Try it before touching `system_a`
@@ -188,20 +188,26 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | `ai.py` | the steps hear, think, say on Gemini, OpenAI or any OpenAI-compatible server; settings in `ai.json` |
 | `assistant.py` | keys, recording, playback, factory reset; starts the next two; log `/tmp/assistant.log` |
 | `media.py` | song, remote control and shared volume for AirPlay (metadata pipe of shairport-sync, DACP) and Bluetooth; decides who gets the speaker; a thread of `assistant.py` |
+| `online.py` | YouTube Music and podcasts: search, queue, playback (`yt-dlp`, `ffmpeg`, `aplay -D music`); used by `media.py` and the page `/listen` of `admin.py` |
 | `bluetooth.py` | drives the stock `btservice` through its client `btmw-rpc-test` on a pty; writes a drop-in to `/run` so that it plays to `hw:0,6` |
 | `wifi_setup.py` | open hotspot `Lucia-Setup-XXXXXX` (hash of the Wi-Fi MAC), page at `http://10.77.0.1`, spoken prompts |
 | `admin.py` | settings page on port 80, a thread of `assistant.py`; colours and base CSS (light, dark) come from `wifi_setup.py` |
-| `ai.json` (or an old `ai.env` with only `GEMINI_API_KEY=`), `wpa_supplicant.conf`, `volume`, `mic_muted`, `name` (for AirPlay and Bluetooth), `bluetooth` (phones allowed to connect), `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
+| `ai.json` (or an old `ai.env` with only `GEMINI_API_KEY=`), `wpa_supplicant.conf`, `volume`, `mic_muted`, `name` (for AirPlay and Bluetooth), `bluetooth` (phones allowed to connect), `bluetooth_off` (exists while the owner has Bluetooth switched off), `admin_password` | owner's data, mode 600 where secret; erased by the factory reset (`USER_FILES`) |
 
 - Python standard library only. Run `--selftest` before and after copying; `sh -n` for shell scripts.
 - Apply: `pkill -f '^python3 /data/lucia/assistant.p[y]'`; a loop in `boot.sh` starts it again within 3 s.
   Without the `^` and brackets, pkill also kills your own remote shell.
 - Prompts: edit `VOICE` in `wifi_setup.py`, then run `python3 /data/lucia/wifi_setup.py --make-voice` on the speaker
   (needs a Gemini key). All sentences are recorded in one request, because separate ones sound like different people.
-- Audio must leave the speaker only after the voice key is pressed, and never while muted.
+- Audio must leave the speaker only after the voice key is pressed, and never while muted. One exception, off by default and switched on by the owner (`again` in `ai.json`): after an answer it
+  listens again, with the blue light on, at most `TURNS` times and never after an order to play. The AI ends it with `[[end]]` when nobody talks to it.
 - The settings page offers only Gemini and OpenAI, by the owner's choice. For a local AI or another OpenAI-compatible server, edit
   `ai.json`: `"mode": "custom"`, and in each of `hear`, `think`, `say` either `"by": "gemini"`/`"openai"` or `"by": "custom"` with
   `url` (ending in `/v1`, a LAN IP, not localhost), `model`, `key`. `say` must return 16-bit WAV. Saving AI settings on the page ends this mode.
+- Voice orders are plain text: `ai.PLAY` asks the model to answer `[[song ...]]`, `[[podcast show|episode]]`, `[[pause]]` and so on; `media.voice()`
+  carries them out and returns the sentence to say. Playback starts in `media.resume()`, after that sentence.
+- `online.py --try WORDS` searches without playing. YouTube refuses about a third of its direct addresses (403, seen 2026-12), so HLS comes first in `FORMAT`.
+  yt-dlp warns that it has no JavaScript runtime; it worked without. quickjs did not finish within 40 s in an emulated armv7.
 - `fake_server()` in `ai.py` is a stand-in for such a server; extend it when you change requests.
 - OpenAI shuts down every `/v1/audio/speech` model on 2027-01-06, so the OpenAI preset speaks through `gpt-audio-1.5`
   on `/v1/chat/completions`. Check model names against OpenAI's docs before blaming the code.
@@ -222,13 +228,16 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 | Plays but silent | wrong device (see hardware facts), or volume not a multiple of 10 |
 | shairport-sync segfaults on play | needs `use_precision_timing = "no"` |
 | SSH refused after boot | stock `droproot_setup.sh` makes `/data` 775 at every boot; `boot.sh` must undo it after `ipcd` starts |
+| `lucia-mini.local` and AirPlay are not found, the IP address works | the Wi-Fi driver drops all multicast after each join; the `allmulti` loop in `boot.sh` must run |
 | avahi or dbus will not start | stale `/run/dbus/dbus.pid` |
 | A new AirPlay entry after each boot | random `ifb0` MAC; `boot.sh` deletes `ifb0`/`ifb1` |
 | Burst of noise after speech | C2PA data at the end of Gemini audio; `audio_only()` cuts it |
 | Style text is read aloud | it belongs in `speechMetadata.style`, not in the text |
 | Short orange flash every 2 s | no Wi-Fi for 10 s or more; steady orange is "thinking" |
 | Answers with gaps, `underrun` in `/tmp/assistant.log` | Wi-Fi was slow: ping the router from the speaker. `steady()` holds the speech back in that case |
+| Songs and podcasts take long to start | the Wi-Fi driver receives only 80 KB/s after each join until it has scanned once (`iw dev wlan0 scan`), then 2.5 MB/s (seen twice before and once in a direct test, 2026-12-31); the loop in `boot.sh` does it |
 | Three red blinks when talking | the AI failed or is not set up: read `/tmp/assistant.log`, or press test on the settings page |
+| Songs do not start, podcasts do | YouTube changed: read `/tmp/assistant.log`, `pip install --break-system-packages -U yt-dlp` (`online.py` does this once a day after a failure) |
 | Flash says OKAY, data unchanged | FILL chunks: use the tools here |
 
 ## Not verified
@@ -236,5 +245,7 @@ fastboot. If the speaker stays cyan after the reboot: fastboot (Vol+), then, aft
 The OpenAI preset and custom servers against real services (only a fake server, and "think" on Gemini's
 OpenAI-compatible endpoint); any second unit or other firmware; `rootfs_guard.sh restore` on a live speaker; the hotspot firewall and the
 password-free hotspot with a real phone; this install from start to finish in this order.
+`online.py` was tried on the speaker with real songs and podcasts (2026-12-31), and Gemini kept to the `[[...]]` orders for ten typed requests; a spoken podcast request worked too. Open: changing songs with the keys while something plays, listening again after an answer (`again`) with a real voice,
+handing over to and from AirPlay and Bluetooth, OpenAI's use of the orders, and joining another Wi-Fi from the settings page (going back after a failure was tried).
 Bluetooth was tried with one Android phone only (sound and volume in both directions). Not tried: iPhone, pairing with the 5 s press,
 pause and resume around the voice key, the change between AirPlay and Bluetooth, previous/next on the settings page, a reboot with this `boot.sh`.

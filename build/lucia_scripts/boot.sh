@@ -72,6 +72,19 @@ printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > "$ALP/etc/resolv.conf"
 # boot, leaving one more "Lucia Mini" in the AirPlay list each time. Without ifb it uses tunl0 (all zero).
 chroot "$ALP" /bin/sh -c 'ip link delete ifb0 type ifb; ip link delete ifb1 type ifb'
 
+# Two faults of the Wi-Fi driver, back each time it joins a network. It drops all multicast, so that nobody finds
+# lucia-mini.local: allmulti off and on. And it receives only 80 KB/s until it has scanned once; then 2.5 MB/s.
+( joined=
+while :; do
+    ifconfig wlan0 -allmulti; ifconfig wlan0 allmulti
+    now=$(cat /sys/class/net/wlan0/carrier_changes)
+    if [ "$now" != "$joined" ] && [ "$(cat /sys/class/net/wlan0/carrier)" = 1 ]; then
+        sleep 3
+        iw dev wlan0 scan >/dev/null && joined=$now
+    fi
+    sleep 15
+done ) >/dev/null 2>&1 &
+
 # Start dbus, avahi, sshd, shairport-sync and the voice assistant inside Alpine
 chroot "$ALP" /bin/sh -c "
     killall shairport-sync avahi-daemon dbus-daemon sshd 2>/dev/null || true

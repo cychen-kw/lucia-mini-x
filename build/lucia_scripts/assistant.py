@@ -6,7 +6,7 @@ Audio leaves the device only after the voice key is pressed, never while muted.
 import array, fcntl, io, math, os, queue, re, select, socket, struct
 import subprocess, sys, threading, time, wave
 
-import ai, bluetooth, media
+import ai, bluetooth, media, online
 
 MUTE_FILE = "/data/lucia/mic_muted"
 VOL_FILE = "/data/lucia/volume"         # boot.sh restores it
@@ -22,13 +22,17 @@ SPEECH_MARGIN_DB = 9                  # louder than background by this = speech
 QUIET_FLOOR_DB = -62                  # assumed background until 1.5 s were heard
 END_SILENCE_S, START_TIMEOUT_S, MAX_S = 1.0, 6, 15
 
+TURNS = 10                            # at most, when it listens again after an answer (ai.json: "again")
+
 OFF, RED, GREEN, BLUE, ORANGE, WHITE = 0x00, 0x01, 0x04, 0x10, 0x05, 0x15
 HOLD_BACK_S = 12                      # slow Wi-Fi: speak after this long even if gaps are likely
 OFFLINE_S = 10                        # without Wi-Fi this long = orange flashes
 HOLD_S = 5                            # voice key held this long = Wi-Fi setup
+MUTE_S = 1                            # mute key held this long = microphone off or on; shorter = play or pause
+TWICE_S = .4                          # a second press of a volume key within this = next or previous song
 RESET_S, CONFIRM_S = 10, 20           # voice + mute held this long = factory reset; time to confirm
 # Everything the owner put in. Programs and SSH access stay; the settings page is back to its first password.
-USER_FILES = ("wpa_supplicant.conf", "wpa_supplicant.new", "volume", "volume.tmp", "mic_muted", "name", "name.tmp", "bluetooth", "bluetooth.tmp",
+USER_FILES = ("wpa_supplicant.conf", "wpa_supplicant.new", "volume", "volume.tmp", "mic_muted", "name", "name.tmp", "bluetooth", "bluetooth.tmp", "bluetooth_off",
               "ai.env", "ai.json", "ai.json.tmp",
               "admin_password", "admin_password.tmp")
 KEY_VOICE, KEY_MUTE, KEY_DOWN, KEY_UP = 30, 50, 114, 115
@@ -79,7 +83,7 @@ def music(on):
 
 
 def speaker_busy():
-    """AirPlay or Bluetooth is playing."""
+    """AirPlay, Bluetooth or online.py is playing."""
     with open(SPK_STATUS) as f:
         return not f.read().startswith("closed")
 
@@ -277,17 +281,29 @@ class Session(threading.Thread):
         self.cfg = ai.load()
         if ai.missing(self.cfg):
             raise RuntimeError("AI is not set up yet")
-        led(BLUE)
+        led(BLUE)                                            # at once, before the music is silent
         self.hush()
-        wav = self.record()
-        if not wav or self.cancelled:
-            return
-        led(ORANGE)
-        t = time.time()
-        reply = self.ask(wav)
-        log("answer after %.1fs, %d chars" % (time.time() - t, len(reply)))
-        if not self.cancelled:
+        for _ in range(TURNS):
+            led(BLUE)                                        # on whenever it records
+            wav = self.record()
+            if not wav or self.cancelled:
+                return
+            led(ORANGE)
+            t = time.time()
+            text = self.ask(wav)
+            if self.cancelled:
+                return
+            if ai.END in text:                               # nobody was talking to it
+                return log("conversation over")
+            reply = media.voice(text)                        # may be an order to play something
+            log("answer after %.1fs, %d chars" % (time.time() - t, len(reply)))
+            if self.cancelled:
+                return
             self.speak(reply, t)
+            if reply != text or self.cancelled or muted() or not ai.load()["again"]:
+                return
+            self.cfg = {**self.cfg, "follow": True}
+            time.sleep(.3)                                   # its own last word must fade away
 
     def hush(self):
         Session.talking = self
@@ -346,7 +362,7 @@ class Session(threading.Thread):
     def ask(self, wav):
         Session.history = [h for h in self.history if time.time() - h[0] < 180][-3:]
         user, text = ai.answer(self.cfg, [h[1:] for h in self.history], wav)
-        if user and not self.cancelled:
+        if user and not self.cancelled and ai.END not in text:
             self.history.append((time.time(), user, text))
         return text
 
@@ -377,6 +393,12 @@ class Buttons:
     """Turns key presses and releases into actions; no hardware, so selftest() can drive it."""
     def __init__(self):
         self.held, self.combo, self.confirm_until = {}, False, 0
+        self.last, self.twice, self.owed = (0, 0, 0), None, None      # (key, time, presses in a row); second press that waits; volume step to catch up on
+        self.playing = lambda: False                                  # only then two presses change the song
+
+    def waiting(self):
+        """Whether tick() has to be called more often."""
+        return self.twice or KEY_MUTE in self.held
 
     def press(self, code, t):
         if self.confirm_until:
@@ -385,16 +407,33 @@ class Buttons:
         self.held[code] = t
         if KEY_VOICE in self.held and KEY_MUTE in self.held:
             self.combo = True
-            return "mute" if code == KEY_VOICE else "cancel"      # undo what the first key did
-        return {KEY_UP: "up", KEY_DOWN: "down", KEY_MUTE: "mute", KEY_VOICE: "voice"}.get(code)
+            return None if code == KEY_VOICE else "cancel"        # undo what the first key did
+        act = {KEY_UP: "up", KEY_DOWN: "down", KEY_VOICE: "voice"}.get(code)
+        if act in ("up", "down"):
+            key, before, n = self.last
+            n = n + 1 if key == code and t - before <= TWICE_S else 1
+            self.last = code, t, n
+            if n == 2 and self.playing():             # the song, or the volume if a third one follows
+                self.twice = code, t
+                return None
+            if n == 3 and self.twice:
+                self.twice, self.owed = None, act
+        return act
 
     def release(self, code):
-        self.held.pop(code, None)
+        short = self.held.pop(code, None) is not None and code == KEY_MUTE and not self.combo
         if self.combo:                                # the key still down must not count as a long press
             self.combo = False
             self.held.clear()
+        return "play" if short else None
 
     def tick(self, t):
+        if self.owed:
+            act, self.owed = self.owed, None
+            return act
+        if self.twice and t - self.twice[1] > TWICE_S:
+            code, self.twice, self.last = self.twice[0], None, (0, 0, 0)
+            return "next" if code == KEY_UP else "prev"
         if self.confirm_until and t > self.confirm_until:
             self.confirm_until = 0
             return "reset_cancel"
@@ -409,11 +448,26 @@ class Buttons:
         elif t - self.held.get(KEY_UP, t) >= HOLD_S:
             self.held.clear()
             return "pair"
+        elif t - self.held.get(KEY_MUTE, t) >= MUTE_S:
+            self.held.pop(KEY_MUTE)
+            return "mute"
+
+
+def remote(do):
+    """Play, pause, next, previous on whatever plays. A dull tone if that is not possible."""
+    def run():
+        try:
+            media.command(do)
+        except Exception as e:
+            log(do, "failed:", type(e).__name__, e)
+            beep(TONES["end"])
+    threading.Thread(target=run, daemon=True).start()
 
 
 def factory_reset():
     import admin
     log("factory reset")
+    online.stop()
     bluetooth.forget()
     subprocess.run(["chroot", "/proc/1/root", "killall", "wpa_supplicant", "udhcpc"])
     subprocess.run(["chroot", "/proc/1/root", "ifconfig", "wlan0", "0.0.0.0"])
@@ -442,6 +496,7 @@ def main():
     fds = [os.open("/dev/input/event%d" % n, os.O_RDONLY) for n in (2, 3)]   # event3: volume down
     fmt = "llHHi"
     size, buttons = struct.calcsize(fmt), Buttons()
+    buttons.playing = lambda: (lambda n: bool(n and n["playing"] and n["controls"]))(media.now())
     session = setup = None
     online, offline = time.monotonic(), False
     before = 0                                        # volume before the key that may become a long press
@@ -479,12 +534,13 @@ def main():
         elif not active:
             led(idle_light(muted(), offline, time.monotonic()))
         actions = []
-        for fd in select.select(fds, [], [], 0.5)[0]:
-            for _, _, typ, code, value in struct.iter_unpack(fmt, os.read(fd, size * 64)):
+        for fd in select.select(fds, [], [], .05 if buttons.waiting() else .5)[0]:
+            for sec, usec, typ, code, value in struct.iter_unpack(fmt, os.read(fd, size * 64)):
+                late = time.time() - sec - usec / 1e6         # a volume step takes a while; the next press waited meanwhile
                 if typ == 1 and value == 1:
-                    actions.append(buttons.press(code, time.monotonic()))
+                    actions.append(buttons.press(code, time.monotonic() - (late if 0 < late < 3 else 0)))
                 elif typ == 1 and value == 0:
-                    buttons.release(code)
+                    actions.append(buttons.release(code))
         actions.append(buttons.tick(time.monotonic()))
         for act in filter(None, actions):
             in_setup = setup and setup.poll() is None
@@ -497,6 +553,15 @@ def main():
                     set_volume(before, True)          # the press also counted as one step up
                     media.tell_volume(before)
                     bluetooth.pair()
+                elif act in ("next", "prev"):
+                    set_volume(before, True)          # the first press was a volume step
+                    media.tell_volume(before)
+                    remote(act)
+                elif act == "play":
+                    if active:                        # stops the answer; what played before goes on
+                        session.cancel()
+                    else:
+                        remote("toggle")
                 elif act == "mute":
                     set_mute(not muted())
                     if muted() and active:
@@ -561,31 +626,66 @@ def selftest():
     assert did == [False, False]                      # an interrupted answer must not turn the music on in the next question
     two.done()
     assert did[-1] is True and Session.talking is None
+    kept = ai.load, ai.missing, ai.answer, media.voice, globals()["muted"], globals()["led"]
+    lights, replies, again, silent = [], [], [True], [False]
+    globals().update(muted=lambda: silent[0], led=lights.append)
+    ai.load, ai.missing = lambda: {"again": again[0]}, lambda cfg: ""
+    media.voice = lambda text: "好，播放。" if text.startswith("[[song") else text
+
+    def talk_to(*answers):
+        said, follow, answers = [], [], list(answers)
+        s = Session()
+        s.hush, s.record = lambda: None, lambda: b"wav" if answers else None
+        ai.answer = lambda cfg, history, wav: (follow.append(cfg.get("follow", False)), ("x", answers.pop(0)))[1]
+        s.speak = lambda text, t: said.append(text)
+        s.converse()
+        return said, follow
+    assert talk_to("一", "二", ai.END, "三") == (["一", "二"], [False, True, True]) and len(Session.history) == 2
+    assert talk_to("一", "[[song x]]", "三")[0] == ["一", "好，播放。"]                    # it plays, so it does not listen
+    assert len(talk_to(*"一" * 30)[0]) == TURNS and talk_to("一")[0] == ["一"]             # never ending; silence
+    silent[0] = True
+    assert talk_to("一", "二")[0] == ["一"]
+    silent[0], again[0] = False, False
+    assert talk_to("一", "二")[0] == ["一"] and lights.count(BLUE) >= lights.count(ORANGE)
+    ai.load, ai.missing, ai.answer, media.voice = kept[:4]
+    globals().update(muted=kept[4], led=kept[5])
+    Session.history = []
     t = struct.unpack("<3360i", tone())
     assert t[0] == 0 and 2**28 < max(t) <= 2**29 and abs(t[-1]) < 2**24
     out, prev = upsample(struct.pack("<hh", 100, -32768), 0)
     assert struct.unpack("<4i", out) == (100 * 32768, 100 * 65536, -32668 * 32768, -2**31) and prev == -32768
     assert to_wav([2.0**24, -2.0**20] * 10)[:4] == b"RIFF"
     V, M, U = KEY_VOICE, KEY_MUTE, KEY_UP
-    def keys(*steps):                                 # (time, key) press, (time, -key) release
+    def keys(*steps, playing=False):                  # (time, key) press, (time, -key) release
         b, got, steps, t = Buttons(), [], list(steps), 0
+        b.playing = lambda: playing
         while t <= 60:
             while steps and steps[0][0] <= t:
                 k = steps.pop(0)[1]
-                got.append(b.press(k, t)) if k > 0 else b.release(-k)
+                got.append(b.press(k, t) if k > 0 else b.release(-k))
             got.append(b.tick(t))
-            t += 0.5
+            t = round(t + .1, 1)
         return [g for g in got if g]
     assert keys((1, V), (2, -V)) == ["voice"]
     assert keys((1, V), (8, -V)) == ["voice", "setup"]
-    assert keys((1, M), (9, -M)) == ["mute"]
+    assert keys((1, M), (9, -M)) == ["mute"] and keys((1, M), (1.3, -M)) == ["play"]
+    D = KEY_DOWN
+    press = lambda k, *at: [s for t in at for s in ((t, k), (t + .1, -k))]
+    assert keys(*press(U, 1, 1.3), playing=True) == ["up", "next"] and keys(*press(D, 1, 1.3), playing=True) == ["down", "prev"]
+    assert keys(*press(U, 1, 1.3)) == ["up", "up"]                                  # nothing plays: volume
+    assert keys(*press(U, 1, 1.3, 1.6, 1.9), playing=True) == ["up"] * 4             # many: volume
+    assert keys(*press(U, 1, 1.6), playing=True) == ["up", "up"]                    # slow: volume
+    assert keys(*press(U, 1), *press(D, 1.3), playing=True) == ["up", "down"]
+    assert keys(*press(U, 1, 1.3, 3, 3.3), playing=True) == ["up", "next"] * 2
     assert keys((1, U), (8, -U)) == ["up", "pair"] and keys((1, U), (3, -U)) == ["up"]
-    assert keys((1, M), (1, V), (6, -M), (20, -V)) == ["mute", "mute"]              # let go early: nothing
+    assert keys((1, M), (1, V), (6, -M), (20, -V)) == []                            # let go early: nothing
     assert keys((1, V), (3, M), (6, -M), (20, -V)) == ["voice", "cancel"]
     ask = [(1, V), (1, M), (13, -M), (13, -V)]
     assert keys(*ask) == ["voice", "cancel", "reset_ask", "reset_cancel"]           # no answer
     assert keys(*ask, (15, V), (16, -V)) == ["voice", "cancel", "reset_ask", "reset"]
     assert keys(*ask, (15, U), (16, -U)) == ["voice", "cancel", "reset_ask", "reset_cancel"]
+    assert keys((1, M), (1, V), (13, -M), (13, -V)) == ["reset_ask", "reset_cancel"]
+    assert keys(*ask, (15, M), (15.2, -M)) == ["voice", "cancel", "reset_ask", "reset_cancel"]      # its release does nothing more
     assert keys((1, V), (1, M), (40, -M), (40, -V)) == ["voice", "cancel", "reset_ask", "reset_cancel"]
     global get_volume, set_volume, beep, led
     kept, did, level = (get_volume, set_volume, beep, led), [], [90]
