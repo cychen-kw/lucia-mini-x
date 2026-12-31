@@ -332,7 +332,7 @@ def speaker_page(msg=""):
     return shell("/", (
         "<p class=tip>還沒設定 AI，語音助理不能回答。<a href=/ai>前往設定</a></p>" if missing else "") + (
         "%s<div class=group><div class=vol><label for=volume>音量</label><output id=level for=volume>%s</output>"
-        "<input id=volume type=range min=0 max=100 step=10 value=%s style=--v:%s%s></div>"
+        "<input id=volume type=range min=0 max=100 step=5 value=%s style=--v:%s%s></div>"
         "<div class=row><div><label for=mic>麥克風</label><small id=micnote>%s</small></div><input id=mic type=checkbox role=switch class=switch%s></div>"
         "<div class=row><div><label for=again>連續對話</label><small>回答完會亮藍燈，再聽 6 秒，不用按鍵。旁人的聲音也可能被錄到</small></div><input id=again type=checkbox role=switch class=switch%s></div>"
         "<div class=row><div><b>試聽聲音</b><small>用目前設定的聲音唸一句話</small></div><button id=play class=plain%s>播放</button></div></div>"
@@ -357,7 +357,7 @@ def speaker_page(msg=""):
 
 
 def listen_page(msg=""):
-    return shell("/listen", PLAYER.replace("MORE", "<div class=line><label for=volume>音量</label><input id=volume type=range min=0 max=100 step=10><output id=level for=volume></output></div>") + (
+    return shell("/listen", PLAYER.replace("MORE", "<div class=line><label for=volume>音量</label><input id=volume type=range min=0 max=100 step=5><output id=level for=volume></output></div>") + (
         "<form id=find class=find role=search><div class=kinds role=radiogroup aria-label=種類><label><input type=radio name=kind value=song checked>音樂</label>"
         "<label><input type=radio name=kind value=show>Podcast</label></div><input name=q type=search maxlength=100 required aria-label=關鍵字 placeholder='歌名或歌手' "
         "enterkeyhint=search><button>搜尋</button></form><button id=back type=button class=plain hidden>回到節目清單</button><p id=info class=soft role=status>點一下搜尋結果，就會在音箱播放。也可以按語音鍵說「播放」加上歌名或節目名稱。</p>"

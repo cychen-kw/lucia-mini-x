@@ -41,10 +41,10 @@ amixer sset "O04 I08" on 2>/dev/null || true
 amixer sset "I2S O03_O04" on 2>/dev/null || true
 amixer sset "Master" on 2>/dev/null || true
 amixer sset "Master Switch X" on 2>/dev/null || true
-# Only multiples of 10 work; any other value mutes the amp. 70 = stock level.
+# Only multiples of 10 work; any other value mutes the amp. 70 = stock level. For 45 it gets 50; assistant.py lowers the rest.
 VOL=$(cat /data/lucia/volume 2>/dev/null)     # last volume, saved by assistant.py
-case "$VOL" in 0|[1-4]0) ;; *) VOL=50 ;; esac     # 50 = default, and the most after a start: power may come back at night
-amixer sset "TAS5782M DAC Master" "$VOL" 2>/dev/null || true
+case "$VOL" in 0|5|[1-4][05]) ;; *) VOL=50 ;; esac     # 50 = default, and the most after a start: power may come back at night
+amixer sset "TAS5782M DAC Master" "$(( (VOL + 5) / 10 * 10 ))" 2>/dev/null || true
 
 # Mount Alpine chroot
 ALP=/data/lucia/alpine

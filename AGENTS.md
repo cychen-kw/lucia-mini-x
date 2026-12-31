@@ -50,7 +50,8 @@ After the install, `ssh root@lucia-mini.local` lands in an **Alpine chroot**, no
 - Speaker: `hw:0,6` (DL1, music) and `hw:0,9` (DL2, voice; needs the switches `O03 I07` and `O04 I08`, set in `boot.sh`), S32. They mix
   in hardware, but only at one rate (44.1 kHz). Use the names `music` and `voice` from `asound.conf`. Do not switch off `O03 I05` or `O04 I06`
   while music plays: the amp stays silent afterwards. To mute, set the control `Music` to 0. `hw:0,0` plays without error but is silent. Mics: `hw:0,1`, 6 channels, S32, 16 kHz.
-- Amp volume `TAS5782M DAC Master` accepts only 0, 10, ... 100. Any other value mutes.
+- Amp volume `TAS5782M DAC Master` accepts only 0, 10, ... 100. Any other value mutes. The owner's volume has steps of 5: `trim()` in `assistant.py` lowers the
+  software controls `Music` and `Voice` (`asound.conf`) by half an amp step. These two exist only after their channel was opened once.
 - Keys: voice 30, mute 50, Vol+ 115 on `/dev/input/event2`; Vol- 114 on `event3`.
 - Wi-Fi is 2.4 GHz here. `echo AP > /dev/wmtWifi` creates `ap0` next to `wlan0`; hostapd on `wlan0` fails.
 - A software reboot used to take 90 s to shut down, because the stock `appmainprog` ignores the stop signal. `boot.sh` sets its limit to 10 s for
@@ -247,5 +248,6 @@ OpenAI-compatible endpoint); any second unit or other firmware; `rootfs_guard.sh
 password-free hotspot with a real phone; this install from start to finish in this order.
 `online.py` was tried on the speaker with real songs and podcasts (2026-12-31), and Gemini kept to the `[[...]]` orders for ten typed requests; a spoken podcast request worked too. Open: changing songs with the keys while something plays, listening again after an answer (`again`) with a real voice,
 handing over to and from AirPlay and Bluetooth, OpenAI's use of the orders, and joining another Wi-Fi from the settings page (going back after a failure was tried).
+Volume in steps of 5 (2026-12-31): keys and mixer values were checked on the speaker. Not tried: phones (`ECHO_S` in `media.py`), and a reboot with a saved value that ends in 5.
 Bluetooth was tried with one Android phone only (sound and volume in both directions). Not tried: iPhone, pairing with the 5 s press,
 pause and resume around the voice key, the change between AirPlay and Bluetooth, previous/next on the settings page, a reboot with this `boot.sh`.

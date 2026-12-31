@@ -19,6 +19,8 @@ EMPTY = {"title": "", "artist": "", "album": "", "length": 0, "playing": False, 
          "ip": "", "port": 0, "token": "", "active": False, "fresh": True}
 state = dict(EMPTY)
 owner = {"now": "", "held": "", "released": False}        # "airplay", "bluetooth" or "online"; held: who goes on after a question; released: Bluetooth has to take() again
+ECHO_S = 2.5                          # a phone answers our volume with the nearest one it knows, e.g. 37.5 for 35: not a wish
+told = {}                             # what we sent last to AirPlay (True) and Bluetooth (False), and when
 speaker = {}                          # get(), set(percent), busy()
 TEXT = {"minm": "title", "asar": "artist", "asal": "album", "clip": "ip", "acre": "token"}
 ORDER = re.compile(r"\[\[\s*(song|podcast|pause|resume|next|prev)\b\s*([^\[\]|]*?)\s*(?:\|\s*([^\[\]]*?)\s*)?\]\]")       # see ai.PLAY
@@ -30,13 +32,16 @@ def log(*a):
 
 
 def percent(airplay):
-    """AirPlay sends -30 (quiet) to 0 (loud), or -144 for mute; the amp takes tens."""
-    return 0 if airplay < -30 else max(10, round((airplay + 30) / 3) * 10)
+    """AirPlay sends -30 (quiet) to 0 (loud), or -144 for mute; we take steps of 5."""
+    return 0 if airplay < -30 else max(5, round((airplay + 30) / 1.5) * 5)
 
 
 def wish(new, st):
     """The sender in state st asks for a volume."""
     now = speaker["get"]()
+    last, at = told.get(st is state, (0, -99))
+    if not st["fresh"] and abs(new - last) <= 5 and time.monotonic() - at < ECHO_S:
+        return
     if st["fresh"] and new > max(now, FIRST_MAX):
         log("first volume %d limited" % new)
         new = max(now, FIRST_MAX)
@@ -45,7 +50,7 @@ def wish(new, st):
     if new != now:
         speaker["set"](new)
         if st is state:
-            bluetooth.tell_volume(new)
+            tell_bluetooth(new)
 
 
 def started(who):
@@ -230,6 +235,11 @@ def voice(text):
         return "沒有成功，請稍後再試一次。"
 
 
+def tell_bluetooth(new):
+    told[False] = new, time.monotonic()
+    bluetooth.tell_volume(new)
+
+
 def tell_volume(new):
     """Moves the slider on the phone or computer, if it lets us."""
     def run():
@@ -238,8 +248,9 @@ def tell_volume(new):
         except Exception as e:
             log("volume not sent back:", type(e).__name__, e)
     if state["token"]:
+        told[True] = new, time.monotonic()
         threading.Thread(target=run, daemon=True).start()
-    bluetooth.tell_volume(new)
+    tell_bluetooth(new)
 
 
 def start(name, tones, **functions):
@@ -247,7 +258,7 @@ def start(name, tones, **functions):
     online.start(started=lambda: started("online"), failed=lambda: tones("end"))
     threading.Thread(target=listen, daemon=True).start()
     bluetooth.start(started=lambda: threading.Thread(target=started, args=("bluetooth",), daemon=True).start(),
-                    volume=lambda v: wish(0 if v <= 0 else min(100, max(10, round(v / 10) * 10)), bluetooth.state), level=speaker["get"], name=name, tones=tones)
+                    volume=lambda v: wish(0 if v <= 0 else min(100, max(5, round(v / 5) * 5)), bluetooth.state), level=speaker["get"], name=name, tones=tones)
 
 
 def selftest():
@@ -271,7 +282,7 @@ def selftest():
     speaker.update(get=lambda: vol[-1], set=vol.append, busy=lambda: False)
     sent = []
     bluetooth.send = lambda *a: sent.extend(a)
-    assert [percent(x) for x in (-144, -30, -29.9, -15, 0)] == [0, 10, 10, 50, 100]
+    assert [percent(x) for x in (-144, -30, -29.9, -15, 0)] == [0, 5, 5, 50, 100]
     assert now() is None
     raw = (item("clip", b"127.0.0.1") + item("dapo", str(server.server_port).encode()) + item("acre", b"123") + item("pvol", b"0.00,0,0,0")
            + item("pbeg") + item("minm", "歌<b>".encode()) + item("astm", (193538).to_bytes(4, "big")) + item("PICT", b"\xff\xd8jpg") + item("mper", b"\xff"))
@@ -281,6 +292,10 @@ def selftest():
     assert not rest.strip() and vol == [40, 60], (rest, vol)  # limited the first time only
     n = now()
     assert n["title"] == "歌<b>" and n["length"] == 193 and n["playing"] and n["controls"] and n["art"] == 1
+    tell_volume(55)
+    feed(item("pvol", b"-12.0,0,0,0"))                        # its answer to 55, not a wish
+    assert vol == [40, 60]
+    told.clear()
     feed(item("pvol", b"-6.0,0,0,0") + item("pvol", b"-6.1,0,0,0") + item("pfls"))
     assert vol == [40, 60, 80] and not now()["playing"]
     command("next")

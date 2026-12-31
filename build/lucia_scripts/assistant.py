@@ -4,7 +4,7 @@
 Audio leaves the device only after the voice key is pressed, never while muted.
 """
 import array, fcntl, io, math, os, queue, re, select, socket, struct
-import subprocess, sys, threading, time, wave
+import subprocess, sys, tempfile, threading, time, wave
 
 import ai, bluetooth, media, online
 
@@ -76,9 +76,26 @@ def set_mute(on):
     log("muted" if on else "unmuted")
 
 
+def trim(volume):
+    """The amp only knows tens. For a value that ends in 5 it stands at the next ten, and the software volume (0.2 dB a step) takes
+    half of that amp step (0.5 dB per register unit) away. At most 6 dB: from 0 to 10 is a jump of 42 dB."""
+    if volume % 10 != 5:
+        return 255
+    reg = {v: r for r, v in VOL_REG.items()}
+    return 255 - min(30, round((reg[volume - 5] - reg[volume + 5]) * .25 / .2))
+
+
+def softvol(name, value):
+    """Music or Voice, see asound.conf. Such a control exists only after its channel was opened once: then open it for a moment."""
+    cmd = ["amixer", "-q", "cset", "name=" + name, str(value)]
+    if subprocess.run(cmd, stderr=subprocess.DEVNULL).returncode:
+        subprocess.run(["aplay", "-q", "-D", name.lower(), "-t", "raw", "-f", "S32_LE", "-r", "44100", "-c", "2", "-s", "4410", "/dev/zero"], timeout=5)
+        subprocess.run(cmd)
+
+
 def music(on):
     """AirPlay and Bluetooth keep running, only silently: closing their channel would drop the connection."""
-    subprocess.run(["amixer", "-q", "cset", "name=Music", "255" if on else "0"], stderr=subprocess.DEVNULL)   # none before the first song
+    softvol("Music", trim(get_volume()) if on else 0)
     log("music on" if on else "music silent")
 
 
@@ -90,7 +107,12 @@ def speaker_busy():
 
 def get_volume():
     out = subprocess.run(["amixer", "cget", "name=" + VOL_CTL], capture_output=True, text=True).stdout
-    return VOL_REG.get(int(out.rsplit("values=", 1)[1].split()[0]), 50)
+    amp = VOL_REG.get(int(out.rsplit("values=", 1)[1].split()[0]), 50)
+    try:
+        with open(VOL_FILE) as f:
+            return amp - 5 if int(f.read()) == amp - 5 else amp      # see trim()
+    except (OSError, ValueError):
+        return amp
 
 
 def tone(hz=880, ms=70, level=.25):
@@ -121,8 +143,11 @@ def beep(data=TONE, last=[None]):
 
 def set_volume(new, quiet=False):
     """quiet: the sender changed it, so no tone and nothing to send back."""
-    new = max(0, min(100, round(new / 10) * 10))
-    subprocess.run(["amixer", "-q", "cset", "name=" + VOL_CTL, str(new)], check=True)
+    new = max(0, min(100, round(new / 5) * 5))
+    subprocess.run(["amixer", "-q", "cset", "name=" + VOL_CTL, str((new + 5) // 10 * 10)], check=True)
+    softvol("Voice", trim(new))
+    if not Session.talking:                           # else the music is silent now, and music(True) will do it
+        softvol("Music", trim(new))
     log("volume", new)
     if not quiet:
         beep()
@@ -141,7 +166,7 @@ def step_volume(up, light):
     """One key press. At either end: a dull double tone (not heard at 0) and a white flash."""
     now = get_volume()
     if now != (100 if up else 0):
-        return set_volume(now + (10 if up else -10))
+        return set_volume(now + (5 if up else -5))
     beep(TONES["end"])
     if light:                                         # during an answer the light belongs to the session
         led(WHITE)
@@ -479,7 +504,7 @@ def factory_reset():
     Session.history = []
     admin.sessions.clear()
     admin.drafts.clear()
-    subprocess.run(["amixer", "-q", "cset", "name=" + VOL_CTL, "50"])
+    set_volume(50, True)
     apply_mute()
 
 
@@ -512,6 +537,7 @@ def main():
         quiet()
         return subprocess.Popen(["python3", "/data/lucia/wifi_setup.py"])
 
+    softvol("Voice", trim(get_volume()))
     music(True)                                              # after a crash in the middle of an answer
     log("ready, muted" if muted() else "ready")
     if not os.path.exists("/data/lucia/wpa_supplicant.conf"):
@@ -687,8 +713,27 @@ def selftest():
     assert keys((1, M), (1, V), (13, -M), (13, -V)) == ["reset_ask", "reset_cancel"]
     assert keys(*ask, (15, M), (15.2, -M)) == ["voice", "cancel", "reset_ask", "reset_cancel"]      # its release does nothing more
     assert keys((1, V), (1, M), (40, -M), (40, -V)) == ["voice", "cancel", "reset_ask", "reset_cancel"]
-    global get_volume, set_volume, beep, led
-    kept, did, level = (get_volume, set_volume, beep, led), [], [90]
+    assert [trim(v) for v in (0, 5, 10, 45, 50, 55, 95, 100)] == [255, 225, 255, 249, 255, 245, 243, 255]
+    global get_volume, set_volume, beep, led, VOL_FILE
+    kept, ran, amp = (subprocess.run, VOL_FILE), {}, {v: r for r, v in VOL_REG.items()}
+
+    def run(cmd, **k):                                # the mixer
+        if cmd[1] == "cget":
+            return subprocess.CompletedProcess(cmd, 0, "; type=x,values=1\n  : values=%d\n" % amp[ran[VOL_CTL]])
+        ran[cmd[3][5:]] = int(cmd[4])
+        return subprocess.CompletedProcess(cmd, 0)
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run, VOL_FILE = run, d + "/volume"
+        for v in range(0, 101, 5):
+            set_volume(v, True)
+            assert get_volume() == v and ran == {VOL_CTL: v + v % 10, "Voice": trim(v), "Music": trim(v)}, (v, ran)
+        Session.talking, ran["Music"] = 1, 0
+        set_volume(35, True)
+        assert ran == {VOL_CTL: 40, "Voice": trim(35), "Music": 0}       # no music into an answer
+        Session.talking, ran[VOL_CTL] = None, 50
+        assert get_volume() == 50                     # boot.sh took less than what was saved
+    subprocess.run, VOL_FILE = kept
+    kept, did, level = (get_volume, set_volume, beep, led), [], [95]
     get_volume, set_volume, beep, led = lambda: level[0], lambda v: level.__setitem__(0, v), did.append, did.append
     step_volume(True, True)
     assert level == [100] and not did
